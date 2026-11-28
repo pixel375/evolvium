@@ -14,7 +14,7 @@ A persistent artificial technological organism, inspired by Conway's Game of Lif
 ## P00 — repository and build foundation
 - [x] Establish persistent master TODO, handoff rules and full roadmap.
 - [x] Native Godot 4 project, separate simulation model from UI, seedable fixed ticks; GDScript prototype, profile before C++ GDExtension/compute acceleration.
-- [ ] Linux x86_64 native export via GitHub Actions, pinned Godot version/templates; automated tests, smoke tests, downloadable archive; verify exact commit.
+- [x] Linux x86_64 native export via GitHub Actions, pinned Godot version/templates; automated tests, smoke tests, downloadable archive; first successful build 08c9383. Revalidate every subsequent commit.
 - [x] README, architecture, save schema, ignore generated files; no proprietary SDK or secrets required.
 - [ ] Physical SteamOS test; desktop and Gaming Mode, controls, resolution, suspend/resume. Windows later.
 - [ ] Owner: determine source licensing/distribution strategy before commercial release.
@@ -92,3 +92,8 @@ A persistent artificial technological organism, inspired by Conway's Game of Lif
 - Initial Actions run 46177449520 was observed in progress during Godot installation for 08c9383; no successful test/export yet.
 - Static review: prevent unavoidable core thermal death in the starter model by giving the core baseline passive cooling; added a regression assertion. This is an explicit temporary primitive, not learned cooling. Real network energy conservation, local cooling, and longer stress tests remain next priorities.
 - Verify the newer commit's CI separately. Physical SteamOS validation still outstanding.
+
+### 2026-11-28 — P02 power and repair foundation
+- Verified 08c9383 Actions run 46177449520 succeeded and artifact 15276476408 exists; 9529de6 run 46177498473 failed simulation tests (only reported assertion: Reachable damaged component repaired); installation/import passed, export skipped. Prior repair test depended on late-game resource availability; autonomous growth could spend all copper. Added explicit reserved 12 Bits / 2 Cu for growth and deterministic funded repair fixture, plus reserve tests.
+- Replaced duplicating parent signal with conserved per-tick energy accounting: explicit core/collector generation, equal live-branch distribution, maintenance/work/mining costs, resistive/link losses, capacitor storage/release and unused energy. Added local environmental collectors and a basic low-supply growth heuristic; HUD shows energy generated/used/stored. Added 240-tick ledger invariant test and collector restore check. Old v1 saves remain readable; new collector saves are not backward-readable by older binaries.
+- Power is still abstract tree-based, no reverse routing, no actual learned policies, no advanced work jobs or component discovery. Generation and heat coefficients and material costs are provisional. New CI not yet verified at commit time. Next: verify exact run; if green, extend work/job accounting, local feedback learning, and inventory/blueprints. Physical SteamOS test outstanding.

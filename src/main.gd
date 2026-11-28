@@ -96,10 +96,11 @@ func _refresh() -> void:
 		model.tick,model.nodes.size(),model.bits,model.stock[0],model.stock[1],model.stock[2],
 		model.work_total,model.repairs,"Paused" if paused else "Running",speed,
 		model.events[0] if not model.events.is_empty() else "Core awakened"]
+	hud.text += "\nPower %.1f generated | %.1f used | %.1f stored" % [model.power.generated,model.power.used,model.power.stored_after]
 	inspect.text = "Select a component to inspect"
 	if selected >= 0 and selected < model.nodes.size():
 		var n: Dictionary = model.nodes[selected]
-		inspect.text = "#%d %s | Health %.0f%% | Heat %.1f | Signal %.2f\nAge %d ticks | Work %d | Charge %.1f" % [
+		inspect.text = "#%d %s | Health %.0f%% | Heat %.1f | Supply %.2f\nAge %d ticks | Work %d | Charge %.1f" % [
 			n.id,n.kind,n.health,n.heat,n.energy,model.tick-n.born,n.work,n.charge]
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -145,6 +146,7 @@ func _draw() -> void:
 			"core": color = Color("#79ffe3")
 			"capacitor": color = Color("#6c9ef2")
 			"resistor": color = Color("#d2ac6a")
+			"collector": color = Color("#83d58b")
 		if n.health <= 0.0:
 			color = Color("#8c3c42")
 		var size: float = 25.0 if n.kind == "core" else 13.0

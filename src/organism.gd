@@ -3,7 +3,12 @@ extends RefCounted
 
 const VERSION = 1
 const DIRECTIONS = [Vector2i(1,0), Vector2i(0,1), Vector2i(-1,0), Vector2i(0,-1)]
-const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0]}
+const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0], "collector": [24, 3, 2, 3]}
+const REPAIR_BITS = 12
+const REPAIR_COPPER = 2
+const CORE_POWER = 18.0
+const COLLECTOR_POWER = 8.0
+const LINK_EFFICIENCY = 0.92
 const MATERIALS = ["Copper", "Silicon", "Aluminum"]
 const START_STOCK = [60, 40, 30]
 var rng = RandomNumberGenerator.new()
@@ -18,6 +23,8 @@ var events: Array = []
 var work_total: int = 0
 var repairs: int = 0
 var radius: float = 0.0
+# Diagnostics for the last completed power tick; not inputs to future ticks.
+var power: Dictionary = {"generated": 0.0, "stored_before": 0.0, "stored_after": 0.0, "used": 0.0, "lost": 0.0, "unused": 0.0}
 
 func _init(world_seed: int = 42) -> void:
 	seed_value = world_seed
@@ -40,7 +47,7 @@ func _can_build(kind: String) -> bool:
 	if not COST.has(kind):
 		return false
 	var cost: Array = COST[kind]
-	if bits < cost[0]:
+	if bits < cost[0] + REPAIR_BITS or stock[0] < cost[1] + REPAIR_COPPER:
 		return false
 	for i in range(3):
 		if stock[i] < cost[i+1]:
@@ -64,57 +71,92 @@ func _mine(pos: Vector2i) -> void:
 		deposit[1] -= 1
 		stock[deposit[0]] += 1
 
-func step() -> void:
-	tick += 1
-	# Parent-before-child traversal; damaged parents break power supply.
-	var available: Array[float] = []
-	available.resize(nodes.size())
-	available.fill(0.0)
+func _power_tick() -> void:
+	var incoming: Array[float] = []
+	incoming.resize(nodes.size())
+	incoming.fill(0.0)
+	var children: Array = []
+	children.resize(nodes.size())
+	for i in range(nodes.size()):
+		children[i] = []
+	for n in nodes:
+		if n.parent >= 0 and n.health > 0.0:
+			children[n.parent].append(n.id)
+	power = {"generated": 0.0, "stored_before": 0.0, "stored_after": 0.0, "used": 0.0, "lost": 0.0, "unused": 0.0}
+	for n in nodes:
+		power.stored_before += n.charge
 	for n in nodes:
 		var id: int = n.id
+		var supplied: float = incoming[id]
 		if n.health <= 0.0:
 			n.energy = 0.0
+			power.lost += supplied + n.charge
+			n.charge = 0.0
+			n.heat = 20.0 + (n.heat - 20.0) * 0.86
 			continue
-		var supply: float = 0.0
+		var generated: float = 0.0
 		if id == 0:
-			supply = 18.0
-		else:
-			supply = available[n.parent] * 0.84
-		# This first pass uses a simplified per-branch signal/power model,
-		# not a conservation-correct electrical network.
-		if n.kind == "capacitor":
-			var stored: float = minf(8.0, n.charge + supply * 0.1)
-			var released: float = minf(stored, maxf(0.0, 3.0-supply))
-			n.charge = stored - released
-			supply += released
+			generated = CORE_POWER
+		elif n.kind == "collector" and supplied >= 0.1:
+			# Abstract environmental energy harvest; requires an upstream signal.
+			generated = COLLECTOR_POWER
+		power.generated += generated
+		var remaining: float = supplied + generated
+		n.energy = remaining
+		var used: float = minf(remaining, 0.15)
+		remaining -= used
+		var loss: float = 0.0
 		if n.kind == "resistor":
-			supply *= 0.65
-		n.energy = supply
-		available[id] = supply
-		var active: bool = (n.kind == "processor" or n.kind == "core") and supply >= 1.0
-		var load_factor: float = 0.40 if active else 0.12
-		# The starter core has passive cooling; otherwise it inevitably dies
-		# before the organism can discover an actual cooling strategy.
-		if id == 0:
-			load_factor = 0.30
-		var load: float = supply * load_factor
-		n.heat = maxf(20.0, n.heat * 0.86 + load)
-		if n.heat > 48.0:
-			n.health = maxf(0.0, n.health - (n.heat-48.0)*0.08)
-			if n.health == 0.0:
-				_log("Component #%d failed" % id)
-		if active and n.health > 0.0:
+			loss = remaining * 0.35
+			remaining -= loss
+		if n.kind == "capacitor":
+			if remaining > 2.0:
+				var stored: float = minf(maxf(0.0, 8.0 - n.charge), (remaining - 2.0) * 0.2)
+				n.charge += stored
+				remaining -= stored
+			elif not children[id].is_empty():
+				var released: float = minf(n.charge, 2.0 - remaining)
+				n.charge -= released
+				remaining += released
+		# One completed, energy-paid work unit produces one Bit.
+		if (n.kind == "processor" or n.kind == "core") and remaining >= 1.0:
+			remaining -= 1.0
+			used += 1.0
 			n.work += 1
 			work_total += 1
 			bits += 1
-			if tick % 3 == 0:
-				_mine(n.pos)
-	# Repair a locally reachable failed component if the reserve permits.
-	if tick % 8 == 0 and bits >= 12 and stock[0] >= 2:
+		# Every powered component can access its local deposit in this prototype.
+		if tick % 3 == 0 and remaining >= 0.25:
+			remaining -= 0.25
+			used += 0.25
+			_mine(n.pos)
+		var link_loss: float = 0.0
+		if not children[id].is_empty():
+			var share: float = remaining / float(children[id].size())
+			for child in children[id]:
+				incoming[child] = share * LINK_EFFICIENCY
+			link_loss = remaining * (1.0 - LINK_EFFICIENCY)
+		else:
+			power.unused += remaining
+		power.used += used
+		power.lost += loss + link_loss
+		# Heat is driven by local consumption, transmission loss and generation.
+		n.heat = 20.0 + (n.heat - 20.0) * 0.86 + used * 0.8 + (loss + link_loss) * 1.2 + generated * 0.12
+		if n.heat > 48.0:
+			n.health = maxf(0.0, n.health - (n.heat - 48.0) * 0.08)
+			if n.health == 0.0:
+				_log("Component #%d failed" % id)
+		power.stored_after += n.charge
+
+func step() -> void:
+	tick += 1
+	_power_tick()
+	# A repair reserve is protected from autonomous expansion.
+	if tick % 8 == 0 and bits >= REPAIR_BITS and stock[0] >= REPAIR_COPPER:
 		for n in nodes:
-			if n.id != 0 and n.health <= 0.0 and nodes[n.parent].energy >= 1.0:
-				bits -= 12
-				stock[0] -= 2
+			if n.id != 0 and n.health <= 0.0 and nodes[n.parent].health > 0.0 and nodes[n.parent].energy >= 0.1:
+				bits -= REPAIR_BITS
+				stock[0] -= REPAIR_COPPER
 				n.health = 65.0
 				n.heat = 20.0
 				repairs += 1
@@ -122,10 +164,9 @@ func step() -> void:
 				break
 	if tick % 3 != 0:
 		return
-	# Sample an active frontier; no fixed map boundary.
 	for attempt in range(mini(32, nodes.size()*4)):
 		var parent: Dictionary = nodes[rng.randi_range(0, nodes.size()-1)]
-		if parent.health <= 0.0 or parent.energy < 2.0:
+		if parent.health <= 0.0 or parent.energy < 0.5:
 			continue
 		var pos: Vector2i = parent.pos + DIRECTIONS[rng.randi_range(0,3)]
 		if occupied.has(pos):
@@ -133,13 +174,17 @@ func step() -> void:
 		var kind: String = "processor"
 		if parent.heat > 42.0:
 			kind = "resistor"
-		elif parent.energy < 4.0 or rng.randf() < 0.15:
+		elif parent.energy < 3.0 or rng.randf() < 0.22:
+			kind = "collector"
+		elif rng.randf() < 0.15:
 			kind = "capacitor"
-		if _can_build(kind):
-			_pay(kind)
-			_add(pos, parent.id, kind)
-			_log("Built %s #%d" % [kind, nodes.size()-1])
-			break
+		# Alternative affordable designs can keep expansion going.
+		for candidate in [kind, "processor", "collector", "capacitor", "resistor"]:
+			if _can_build(candidate):
+				_pay(candidate)
+				_add(pos, parent.id, candidate)
+				_log("Built %s #%d" % [candidate, nodes.size()-1])
+				return
 
 func damage(id: int) -> void:
 	if id > 0 and id < nodes.size() and nodes[id].health > 0.0:
