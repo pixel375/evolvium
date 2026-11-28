@@ -1,0 +1,83 @@
+# Evolvium: Project Living Circuit — master TODO and session handoff
+
+**Working title:** Evolvium: Project Living Circuit. Branding: spaced EVOLVIUM and PROJECT LIVING CIRCUIT only; dark cyan/teal living circuitry, central core, no extra tagline. Public repository; no secrets or private machine data in commits. Commercial title/trademark clearance is outstanding.
+
+## Required workflow for every future session
+1. Read this file, README, architecture and relevant source/tests first. Inspect main and latest Actions results for the exact commit, then resolve failures before new work.
+2. Work in coherent multi-item passes on main (unless the owner requests otherwise). Never overwrite concurrent changes. Update this file in the same commit as each substantive pass; append dated notes stating what changed, tests/build results, remaining limitations and next priority.
+3. Mark [x] only for implemented items; distinguish local checks, CI verification and physical SteamOS testing. Never invent benchmark/results. Keep manual owner tasks last, after all possible automated work.
+4. Keep source, save formats, rules and test fixtures versioned; preserve old saves or provide migrations. No real malware, external AI API, paid currency or mandatory server dependency for base game. Never commit credentials or personal information. Public repo does not imply an open-source license; do not add a license without owner decision.
+
+## Vision and design constraints
+A persistent artificial technological organism, inspired by Conway's Game of Life, neural cellular automata and emergent systems. A central heart/brain/processor at origin; procedural, irregular outward growth of functioning chips and links; a top-down 2D/2.5D dark circuit ecosystem. Not a scripted animation or conventional factory game: autonomous decisions, meaningful physical constraints, measurable learning, optional player experiments. It may stagnate, contract, recover or die. No guarantees of emergent intelligence. Real hardware contributes simulation throughput, not inherent intelligence or pay-to-win. Offline-first, SteamOS/Linux x86_64 first, Windows later. Initial launch can be experimental, not commercial.
+
+## P00 — repository and build foundation
+- [x] Establish persistent master TODO, handoff rules and full roadmap.
+- [ ] Native Godot 4 project, separate simulation model from UI, seedable fixed ticks; GDScript prototype, profile before C++ GDExtension/compute acceleration.
+- [ ] Linux x86_64 native export via GitHub Actions, pinned Godot version/templates; automated tests, smoke tests, downloadable archive; verify exact commit.
+- [ ] README, architecture, save schema, ignore generated files; no proprietary SDK or secrets required.
+- [ ] Physical SteamOS test; desktop and Gaming Mode, controls, resolution, suspend/resume. Windows later.
+- [ ] Owner: determine source licensing/distribution strategy before commercial release.
+
+## P01 — Birth / playable prototype
+- [ ] Core at (0,0), seeded procedural world; individual stable component IDs, positions, ages, type and links; sparse/chunked world without arbitrary map dimensions (practical hardware limits).
+- [ ] Autonomous non-symmetrical outward growth; actual resource/energy requirements; clear roles for chips and traces; local decisions.
+- [ ] Smooth panning, zooming, follow core, initial close view and automatic zoom out as growth expands; manual override; inspect components and stats.
+- [ ] Dark PCB visuals, cyan/teal traces, visible energy/data pulses, capacitor charge, heat, blinking LEDs, sparks, damage and rebuilding; UI accessible with mouse/controller later.
+- [ ] Pause, speed controls, separate real and simulated age; HUD with component counts, energy, health, throughput, economy and event feed.
+- [ ] Persistence from first playable build: save/load exact state, seed/RNG and learning, autosave, rotating backup, atomic write, schema version, validation, recovery and crash tests; no offline elapsed-time catchup by default.
+- [ ] Simulated test runs, deterministic replay, no negative resources, valid topology, save roundtrip, performance profiling and unattended stability.
+
+## P02 — Metabolism and functional components
+- [ ] Energy generation and distribution, per-component energy use, heat, storage, load, throughput, aging, health, efficiency, link bandwidth/latency, resource conservation.
+- [ ] Basic processors, traces/neurons, capacitors, resistors, thermal/resource sensors, switches, LEDs, memory; each has genuine simulated function. Expand into batteries, regulators, cooling, amplifiers, relays, repair stations, security nodes, manufacturing, mining and logistics hubs.
+- [ ] Local overload, heat damage, explosions damaging nearby components/links, degradation, random failure, power surges/storms, interference, regional isolation, repair, reconstruction, dormancy, resource scarcity; no guaranteed growth.
+- [ ] Core recovery/redundancy/distributed backups; meaningful death/extinction and no forced reset.
+- [ ] Observation overlays: temperature, energy, traffic, health, infection, age, learning, resources, economic contribution; individual history, ancestry, purpose and neighbors.
+
+## P03 — Economy / resources / player fabrication
+- [ ] Bits earned for useful validated simulated work and efficiency, not wall clock alone; expenses for autonomous construction, maintenance, research, and player builds; reserved autonomous/emergency budget, prevent reward farming and arbitrary multiplier exploits.
+- [ ] Seeded hidden deposits of Aluminum, Silicon, Iron, Carbon, Copper, Cobalt, Nickel; later Lithium, Gold, Silver, Gallium, Germanium, alloys, purity and rarity. Discovery by outward exploration/scanners, extraction, refining, depletion, material transport and storage.
+- [ ] Separate blueprint library (discovered knowledge) from inventory (owned stock); compatible component variants and generations, tradeoffs (power/heat/size/speed/reliability/lifespan), stable IDs/provenance.
+- [ ] Crafting recipe example: 15 Cu + 6 Si + 4 Al, 364 Bits placement/build cost (illustrative balance). Reserve materials and Bits once; real simulation work for fabrication, transport, placement/replacement, rewiring and adaptation; interruptions, cancellation/refunds rules; approximately 2–5 minutes normal target initially, hardware/load and supply distance affect duration, not arbitrary real-world timers.
+- [ ] Logistics: regional supply hubs/factories, local stock, congestion, routing, transport latency, shortages, construction queues; nearest appropriate supply hub more meaningful than core distance.
+- [ ] Select any compatible component to replace/upgrade, place, disconnect or dismantle; organism may reject harmful modifications or adopt good designs; player actions logged. Recovery less than material cost, condition/method dependent, Bits generally not returned; recycling stations and improved recovery.
+- [ ] Research investment in efficiency, energy, security, materials, communication, cognition; failed or unexpected outcomes possible; no guaranteed unlock tree.
+- [ ] Fully autonomous / cooperative / supervised / manual / creative modes; no player intervention required; clone save for destructive experiments.
+
+## P04 — Learning, evolution and inventions
+- [ ] Lightweight local policies and experience/credit assignment, measurable rewards (useful work, energy, stability, survival, repair) with costs and anti-trivial-solution tests. Compare alternatives to heat/overload: reduce load, resistance, reroute, duplicate compute, disconnect.
+- [ ] Adaptive policy parameters, bounded exploration, inherited traits, mutations, natural selection, behavioral sharing and specialization; learning that demonstrably improves outcomes over baselines rather than invented intelligence stats.
+- [ ] Hierarchical central/regional/local coordination; regional energy/memory/growth/repair/defense roles, neural plasticity, local/global knowledge, distributed memory, competing strategies, generational lineage.
+- [ ] Discover functional configurations from primitive storage, energy, resistance, switching, transmission, processing, sensing, memory; evaluate measured benefits and register reusable blueprints with history and inventor ID. No promises of general intelligence or spontaneous breakthroughs.
+- [ ] Restricted simulated instruction VM (optional, bounded and sandboxed), adaptive communication protocols, experimental layouts, symbiosis, disconnected regions and possible reproduction; independent organisms competing/cooperating, fossil record.
+
+## P05 — Simulated viruses and immune system
+- [ ] Player-injected simulation-only infection (data states, never real executable malware); parasite, replicator, corruption, heat, silent/dormant, signal disruption, repair sabotage, mutation.
+- [ ] Spread via simulated links, detect anomalies, quarantine, isolate, dismantle, rebuild, preserve knowledge, learned immunity; measure time to detect/contain/recover, compare repeated outbreaks.
+- [ ] Disaster/survival/laboratory modes, damage tools, safe clone experiments, before/after reports.
+
+## P06 — Scale, hardware, persistence and usability
+- [ ] Eco/Balanced/Performance/Unrestricted presets plus thread/memory caps, adaptive workload, real throughput feedback; slower hardware progresses more slowly without weaker rules. Avoid thermal/battery abuse. No mandatory 100% utilization.
+- [ ] Separate simulation rate/render rate, headless/background mode, fixed deterministic tick semantics; suspend/resume; no real computation while powered off.
+- [ ] Data-oriented sparse/chunk layout, spatial index, adjacency, active-region scheduling, stable areas lower frequency only with correct semantics, level of detail, batched rendering and culling. Profile 1k/10k/100k/1M nodes; 10M aspirational, not a promise.
+- [ ] Native C++ GDExtension if profiling warrants, worker threads, GPU compute only where beneficial, cross-platform reproducibility tests.
+- [ ] Versioned saves, exact RNG state, compressed binary/chunk snapshots and SQLite/event history as warranted; retention budgets, replay, migrations, long-run 7-day test; robust against corruption, atomic backups.
+- [ ] Modes: autonomous, sandbox, survival, lab, ambient, accelerated, disaster; settings, controller support, Steam Deck/Machine UX, accessibility and audio/ambient generative sound.
+
+## P07 — History, public map and promotion
+- [ ] Unique organism identity/seed, real/simulated age, permanent history, discovery encyclopedia, lineage/family trees, region statistics, bookmarked components, timeline, time-lapse, daily reports and major event capture.
+- [ ] Original mascot organism runs locally on owner's SteamOS hardware; optional outbound authenticated sync of incremental chunks and snapshots to public read-only website; no inbound control, secrets or personal machine data exposure. Cached map tiles/LOD, public panning/zoom/inspection, stale timestamp, history/discoveries and stats, mobile views, bandwidth/storage budgets.
+- [ ] Cinematic camera, screenshots, time-lapse exports, 9:16 TikTok/Reels format, livestream HUD, automatic daily recaps/significant events, fullscreen ambient and 24/7 stream; actual events only, no fabricated milestones.
+- [ ] Public sharing of saves, blueprints and environment/rule packs, optional Steam Workshop and organism directory later.
+
+## P08 — Commercial / Steam (optional)
+- [ ] Native Windows x86_64 builds/tests and installer/archive later; Steamworks packaging, achievements, cloud saves, controller/Deck compatibility, demo, Early Access, store/capsule branding and pricing after core proven; no required subscriptions or paid Bits.
+- [ ] Rare tradeable modules, alternate capabilities, approved blueprints, cosmetics and historical collectibles; ordinary Bits/raw resources stay local. Imported blueprint still requires research, resources, fabrication and compatibility.
+- [ ] Separate trusted Steam Inventory from editable local save, no local-to-market conversion, authoritative entitlement/drop verification and anti-farming design; market eligibility/Valve approval uncertain. No paid random loot boxes, NFTs/crypto, cash-out or paid currency; optional only after player demand. Review Steam policies, law, publisher fees and security before implementation. Base simulation works offline without marketplace.
+- [ ] Owner manual tasks: title/trademark clearance (existing Evolvium mobile game and similar Illuvium name), license/source strategy, test machine setup, Steamworks enrollment/fees/approval, website/domain credentials, social accounts and marketing. Do after automated work where possible.
+
+## Session log
+### 2026-11-28 — P00 initial planning
+- Captured prior brainstorming, decisions, long-term scope, and handoff rules. Repository is public, initial main had README only.
+- Next: create native Godot prototype and GitHub Actions build/test/export pipeline. No tests or build verified at this planning-only commit.
