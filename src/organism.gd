@@ -92,7 +92,12 @@ func step() -> void:
 		n.energy = supply
 		available[id] = supply
 		var active: bool = (n.kind == "processor" or n.kind == "core") and supply >= 1.0
-		var load: float = supply * (0.40 if active else 0.12)
+		var load_factor: float = 0.40 if active else 0.12
+		# The starter core has passive cooling; otherwise it inevitably dies
+		# before the organism can discover an actual cooling strategy.
+		if id == 0:
+			load_factor = 0.30
+		var load: float = supply * load_factor
 		n.heat = maxf(20.0, n.heat * 0.86 + load)
 		if n.heat > 48.0:
 			n.health = maxf(0.0, n.health - (n.heat-48.0)*0.08)

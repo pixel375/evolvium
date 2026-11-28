@@ -16,6 +16,7 @@ func _initialize() -> void:
 		a.step()
 		b.step()
 	check(a.nodes.size() > 5, "Growth should occur")
+	check(a.nodes[0].health == 100.0, "Starter core should be thermally stable")
 	check(a.snapshot() == b.snapshot(), "Same seed should replay")
 	check(a.bits >= 0, "Bits nonnegative")
 	for amount in a.stock:

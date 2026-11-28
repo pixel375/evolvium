@@ -87,3 +87,8 @@ A persistent artificial technological organism, inspired by Conway's Game of Lif
 - Initial model: single core, seed and exact RNG, sparse occupied grid, parent links, simplified attenuated signals/heat/charge, Bits and finite Cu/Si/Al deposits, paid growth, damage and repair. Camera follow/zoom/pan, inspection, speed/pause and autosave/backup.
 - CI not yet verified at authoring time; Godot unavailable in authoring environment. Check Actions for exact commit before adding features. No physical SteamOS test yet.
 - P01/P02/P03 only partial: simplified energy is NOT conservation correct; no actual learning, blueprint crafting, sophisticated resource logistics, viruses or benchmarks. Next after CI: fix defects, improve power/heat and meaningful work, then local adaptation and discovery. Do not mark the broader checklist items complete until all acceptance conditions are met.
+
+### 2026-11-28 — starter stability review
+- Initial Actions run 46177449520 was observed in progress during Godot installation for 08c9383; no successful test/export yet.
+- Static review: prevent unavoidable core thermal death in the starter model by giving the core baseline passive cooling; added a regression assertion. This is an explicit temporary primitive, not learned cooling. Real network energy conservation, local cooling, and longer stress tests remain next priorities.
+- Verify the newer commit's CI separately. Physical SteamOS validation still outstanding.
