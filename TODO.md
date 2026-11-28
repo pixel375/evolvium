@@ -13,9 +13,9 @@ A persistent artificial technological organism, inspired by Conway's Game of Lif
 
 ## P00 — repository and build foundation
 - [x] Establish persistent master TODO, handoff rules and full roadmap.
-- [ ] Native Godot 4 project, separate simulation model from UI, seedable fixed ticks; GDScript prototype, profile before C++ GDExtension/compute acceleration.
+- [x] Native Godot 4 project, separate simulation model from UI, seedable fixed ticks; GDScript prototype, profile before C++ GDExtension/compute acceleration.
 - [ ] Linux x86_64 native export via GitHub Actions, pinned Godot version/templates; automated tests, smoke tests, downloadable archive; verify exact commit.
-- [ ] README, architecture, save schema, ignore generated files; no proprietary SDK or secrets required.
+- [x] README, architecture, save schema, ignore generated files; no proprietary SDK or secrets required.
 - [ ] Physical SteamOS test; desktop and Gaming Mode, controls, resolution, suspend/resume. Windows later.
 - [ ] Owner: determine source licensing/distribution strategy before commercial release.
 
@@ -81,3 +81,9 @@ A persistent artificial technological organism, inspired by Conway's Game of Lif
 ### 2026-11-28 — P00 initial planning
 - Captured prior brainstorming, decisions, long-term scope, and handoff rules. Repository is public, initial main had README only.
 - Next: create native Godot prototype and GitHub Actions build/test/export pipeline. No tests or build verified at this planning-only commit.
+
+### 2026-11-28 — P00/P01 native prototype implementation
+- Added Godot 4.4.1 project, native Linux export preset, workflow (import, deterministic tests, export, smoke test, downloadable archive), README and architecture.
+- Initial model: single core, seed and exact RNG, sparse occupied grid, parent links, simplified attenuated signals/heat/charge, Bits and finite Cu/Si/Al deposits, paid growth, damage and repair. Camera follow/zoom/pan, inspection, speed/pause and autosave/backup.
+- CI not yet verified at authoring time; Godot unavailable in authoring environment. Check Actions for exact commit before adding features. No physical SteamOS test yet.
+- P01/P02/P03 only partial: simplified energy is NOT conservation correct; no actual learning, blueprint crafting, sophisticated resource logistics, viruses or benchmarks. Next after CI: fix defects, improve power/heat and meaningful work, then local adaptation and discovery. Do not mark the broader checklist items complete until all acceptance conditions are met.

@@ -1,0 +1,212 @@
+extends RefCounted
+## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
+
+const VERSION = 1
+const DIRECTIONS = [Vector2i(1,0), Vector2i(0,1), Vector2i(-1,0), Vector2i(0,-1)]
+const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0]}
+const MATERIALS = ["Copper", "Silicon", "Aluminum"]
+const START_STOCK = [60, 40, 30]
+var rng = RandomNumberGenerator.new()
+var seed_value: int
+var tick: int = 0
+var bits: int = 150
+var stock: Array = START_STOCK.duplicate()
+var nodes: Array = []
+var occupied: Dictionary = {}
+var deposits: Dictionary = {}
+var events: Array = []
+var work_total: int = 0
+var repairs: int = 0
+var radius: float = 0.0
+
+func _init(world_seed: int = 42) -> void:
+	seed_value = world_seed
+	rng.seed = world_seed
+	_add(Vector2i.ZERO, -1, "core")
+
+func _add(pos: Vector2i, parent: int, kind: String) -> void:
+	var id: int = nodes.size()
+	nodes.append({"id": id, "pos": pos, "parent": parent, "kind": kind, "health": 100.0,
+		"heat": 20.0, "energy": 0.0, "born": tick, "work": 0, "charge": 0.0})
+	occupied[pos] = id
+	radius = maxf(radius, Vector2(pos).length())
+
+func _log(message: String) -> void:
+	events.push_front("T%d  %s" % [tick, message])
+	if events.size() > 30:
+		events.pop_back()
+
+func _can_build(kind: String) -> bool:
+	if not COST.has(kind):
+		return false
+	var cost: Array = COST[kind]
+	if bits < cost[0]:
+		return false
+	for i in range(3):
+		if stock[i] < cost[i+1]:
+			return false
+	return true
+
+func _pay(kind: String) -> void:
+	var cost: Array = COST[kind]
+	bits -= cost[0]
+	for i in range(3):
+		stock[i] -= cost[i+1]
+
+func _mine(pos: Vector2i) -> void:
+	# Stable, finite deposits sampled only when a location is reached.
+	if not deposits.has(pos):
+		var local = RandomNumberGenerator.new()
+		local.seed = hash([seed_value, pos.x, pos.y])
+		deposits[pos] = [local.randi_range(0,2), local.randi_range(2,12)]
+	var deposit: Array = deposits[pos]
+	if deposit[1] > 0:
+		deposit[1] -= 1
+		stock[deposit[0]] += 1
+
+func step() -> void:
+	tick += 1
+	# Parent-before-child traversal; damaged parents break power supply.
+	var available: Array[float] = []
+	available.resize(nodes.size())
+	available.fill(0.0)
+	for n in nodes:
+		var id: int = n.id
+		if n.health <= 0.0:
+			n.energy = 0.0
+			continue
+		var supply: float = 0.0
+		if id == 0:
+			supply = 18.0
+		else:
+			supply = available[n.parent] * 0.84
+		# This first pass uses a simplified per-branch signal/power model,
+		# not a conservation-correct electrical network.
+		if n.kind == "capacitor":
+			var stored: float = minf(8.0, n.charge + supply * 0.1)
+			var released: float = minf(stored, maxf(0.0, 3.0-supply))
+			n.charge = stored - released
+			supply += released
+		if n.kind == "resistor":
+			supply *= 0.65
+		n.energy = supply
+		available[id] = supply
+		var active: bool = (n.kind == "processor" or n.kind == "core") and supply >= 1.0
+		var load: float = supply * (0.40 if active else 0.12)
+		n.heat = maxf(20.0, n.heat * 0.86 + load)
+		if n.heat > 48.0:
+			n.health = maxf(0.0, n.health - (n.heat-48.0)*0.08)
+			if n.health == 0.0:
+				_log("Component #%d failed" % id)
+		if active and n.health > 0.0:
+			n.work += 1
+			work_total += 1
+			bits += 1
+			if tick % 3 == 0:
+				_mine(n.pos)
+	# Repair a locally reachable failed component if the reserve permits.
+	if tick % 8 == 0 and bits >= 12 and stock[0] >= 2:
+		for n in nodes:
+			if n.id != 0 and n.health <= 0.0 and nodes[n.parent].energy >= 1.0:
+				bits -= 12
+				stock[0] -= 2
+				n.health = 65.0
+				n.heat = 20.0
+				repairs += 1
+				_log("Repaired #%d" % n.id)
+				break
+	if tick % 3 != 0:
+		return
+	# Sample an active frontier; no fixed map boundary.
+	for attempt in range(mini(32, nodes.size()*4)):
+		var parent: Dictionary = nodes[rng.randi_range(0, nodes.size()-1)]
+		if parent.health <= 0.0 or parent.energy < 2.0:
+			continue
+		var pos: Vector2i = parent.pos + DIRECTIONS[rng.randi_range(0,3)]
+		if occupied.has(pos):
+			continue
+		var kind: String = "processor"
+		if parent.heat > 42.0:
+			kind = "resistor"
+		elif parent.energy < 4.0 or rng.randf() < 0.15:
+			kind = "capacitor"
+		if _can_build(kind):
+			_pay(kind)
+			_add(pos, parent.id, kind)
+			_log("Built %s #%d" % [kind, nodes.size()-1])
+			break
+
+func damage(id: int) -> void:
+	if id > 0 and id < nodes.size() and nodes[id].health > 0.0:
+		nodes[id].health = 0.0
+		nodes[id].energy = 0.0
+		_log("Experiment: disabled #%d" % id)
+
+func snapshot() -> Dictionary:
+	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
+		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
+		"events": events.duplicate(), "work": work_total, "repairs": repairs}
+
+func restore(data: Dictionary) -> bool:
+	if data.get("version") != VERSION or not data.get("nodes") is Array or not data.get("stock") is Array:
+		return false
+	var incoming: Array = data.nodes
+	if incoming.is_empty() or data.stock.size() != 3:
+		return false
+	for key in ["seed","rng","tick","bits","work","repairs"]:
+		if not data.get(key) is int:
+			return false
+	if data.bits < 0 or data.tick < 0 or data.work < 0 or data.repairs < 0:
+		return false
+	for amount in data.stock:
+		if not amount is int or amount < 0:
+			return false
+	if not data.get("deposits") is Dictionary or not data.get("events") is Array:
+		return false
+	var index: Dictionary = {}
+	var bound: float = 0.0
+	for i in range(incoming.size()):
+		var n = incoming[i]
+		if not n is Dictionary or n.get("id") != i or not n.get("pos") is Vector2i:
+			return false
+		if not n.get("parent") is int or not n.get("kind") is String:
+			return false
+		if i == 0:
+			if n.parent != -1 or n.pos != Vector2i.ZERO or n.kind != "core":
+				return false
+		elif n.parent < 0 or n.parent >= i or not COST.has(n.kind):
+			return false
+		elif (n.pos - incoming[n.parent].pos).length_squared() != 1:
+			return false
+		if index.has(n.pos):
+			return false
+		for key in ["health","heat","energy","charge"]:
+			if not n.get(key) is float or not is_finite(n[key]) or n[key] < 0.0:
+				return false
+		if n.health > 100.0 or not n.get("work") is int or not n.get("born") is int:
+			return false
+		index[n.pos] = i
+		bound = maxf(bound, Vector2(n.pos).length())
+	for pos in data.deposits:
+		var d = data.deposits[pos]
+		if not pos is Vector2i or not d is Array or d.size() != 2:
+			return false
+		if not d[0] is int or d[0] < 0 or d[0] > 2 or not d[1] is int or d[1] < 0:
+			return false
+	for event in data.events:
+		if not event is String:
+			return false
+	seed_value = data.seed
+	rng.seed = seed_value
+	rng.state = data.rng
+	tick = data.tick
+	bits = data.bits
+	stock = data.stock.duplicate()
+	nodes = incoming.duplicate(true)
+	deposits = data.deposits.duplicate(true)
+	events = data.events.duplicate()
+	work_total = data.work
+	repairs = data.repairs
+	occupied = index
+	radius = bound
+	return true

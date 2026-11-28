@@ -1,2 +1,21 @@
-# evolvium
-evolvium
+# Evolvium: Project Living Circuit
+
+An offline-first artificial-life simulation, built around a self-growing digital circuit. Working title; prototype, not a finished game.
+
+## Native Linux (SteamOS first)
+Open the [Actions page](https://github.com/pixel375/evolvium/actions), select a **successful** Linux native prototype run, and download its artifact. Extract the outer ZIP and then the tar.gz in SteamOS Desktop Mode. Open a terminal in the extracted directory:
+```sh
+chmod +x Evolvium.x86_64
+./Evolvium.x86_64
+```
+No Proton, Wine, or installed Godot is required for the exported binary. Add the executable as a non-Steam game in Steam to try Gaming Mode. Physical SteamOS compatibility still needs testing.
+
+## Development
+Use Godot 4.4.1 stable, import project.godot and press F6/F5 (main scene). Run the model tests:
+```sh
+godot --headless --path . --script res://tests/run.gd
+```
+Controls: mouse wheel zoom, right drag pan, left click inspect, Space pause, Follow returns to core, 1x/4x/16x speed, Save, Disable selected (simulated damage). Autosave every 30 seconds; saves in Godot user:// (Linux normally ~/.local/share/godot/app_userdata/Evolvium: Project Living Circuit/; exact path follows Godot platform rules).
+
+## First-pass limitations
+Simplified branch signal/energy, finite local deposits (Cu/Si/Al), Bits from simulated active processing, growth, damage and repair. Not real circuit physics, not reinforcement learning, not yet a crafting/virus sandbox. The frame work budget is preliminary, not measured hardware allocation. No marketplace, network dependency, or external AI. See [TODO.md](TODO.md) for the authoritative roadmap and handoff. No license granted by this README; public repository visibility alone does not grant redistribution rights.
