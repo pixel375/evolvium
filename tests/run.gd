@@ -391,6 +391,59 @@ func _initialize() -> void:
 				check(amount >= 0,"Stress material balance")
 	check(restored.restore(stress.snapshot()) and restored.snapshot() == stress.snapshot(),"Longer run save roundtrip")
 	print("Stress 2000 ticks: nodes=",stress.occupied.size()," work=",stress.work_total," elapsed_us=",Time.get_ticks_usec()-start_us)
+	var scout = Model.new(33)
+	scout.stock = [3,1,0,0,0,0,0]
+	for direction in Model.DIRECTIONS:
+		scout.deposits[direction] = [0,0]
+	scout.deposits[Vector2i.RIGHT] = [1,2]
+	check(scout._prospect(scout.nodes[0]),"Adjacent finite vein accessible")
+	check(scout.stock[1] == 2 and scout.prospect_total == 1,"Prospecting credits one extracted unit")
+	check(scout._prospect(scout.nodes[0]) and not scout._prospect(scout.nodes[0]),"Exhaustion prevents resource duplication")
+	var route = Model.new(61)
+	route._add(Vector2i.RIGHT,0,"processor")
+	route._add(Vector2i.DOWN,0,"collector")
+	route._add(Vector2i(1,1),1,"processor")
+	route.damage(1)
+	route.nodes[2].energy = 4.0
+	var route_bits: int = route.bits
+	var route_copper: int = route.stock[0]
+	check(route.try_reroute(3) and route.nodes[3].parent == 2,"Alternative adjacent older parent reconnects node")
+	check(route.bits == route_bits-Model.REROUTE_BITS and route.stock[0] == route_copper-Model.REROUTE_COPPER,"Reroute cost paid exactly once")
+	check(not route.try_reroute(3),"Healthy route not replaced")
+	check(restored.restore(route.snapshot()) and restored.nodes[3].parent == 2,"Rerouted topology persists")
+	route.step(false)
+	check(route.nodes[3].energy > 0.0,"Alternative parent restores power")
+	var old_v7 = route.snapshot()
+	old_v7.version = 7
+	for field in ["history","prospected","reroutes"]:
+		old_v7.erase(field)
+	check(restored.restore(old_v7) and restored.history.is_empty() and restored.reroutes == 0,"v7 migrates with empty history")
+	var chronicle = Model.new(17)
+	for i in range(150):
+		chronicle.step(false)
+	check(chronicle.history.size() == 3 and chronicle.history.back().tick == 150,"Periodic history samples")
+	check(restored.restore(chronicle.snapshot()) and restored.history == chronicle.history,"History roundtrip")
+	var bad_history = chronicle.snapshot()
+	bad_history.history[1].tick = 0
+	check(not restored.restore(bad_history),"Reject nonmonotonic history")
+	print("Growth diagnostic 2000 ticks: materials=",stress.stock," prospected=",stress.prospect_total," reroutes=",stress.reroutes)
+	# Synthetic fixed topologies isolate tick cost; not organic growth or render performance.
+	for size in [1000,10000]:
+		var large = Model.new(57)
+		var width: int = 100
+		for i in range(1,size):
+			var x: int = i % width
+			var y: int = floori(float(i)/width)
+			var parent: int = i-1 if x > 0 else i-width
+			large._add(Vector2i(x,y),parent,"collector" if i%5 == 0 else "processor")
+		var clock: int = Time.get_ticks_usec()
+		for i in range(20):
+			large.step(false)
+		var duration: int = Time.get_ticks_usec()-clock
+		check(large.occupied.size() == size,"Synthetic topology count")
+		var ledger_large: Dictionary = large.power
+		check(absf(ledger_large.generated+ledger_large.stored_before-ledger_large.used-ledger_large.lost-ledger_large.unused-ledger_large.stored_after)<0.001,"Large topology energy conserved")
+		print("Scale benchmark nodes=",size," ticks=20 elapsed_us=",duration," work=",large.work_total)
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

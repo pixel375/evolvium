@@ -35,6 +35,8 @@ var infection_picker: OptionButton
 var slot_picker: OptionButton
 var active_slot: int = 0
 var allow_autosave: bool = true
+var history_label: Label
+var history_panel: PanelContainer
 
 func _ready() -> void:
 	var fresh = Model.new(int(Time.get_unix_time_from_system()))
@@ -67,6 +69,7 @@ func _ready() -> void:
 	_button(bar, "Max", func(): max_mode = true)
 	_button(bar, "Follow", func(): follow = true)
 	_button(bar, "Save", _save)
+	_button(bar, "History", _toggle_history)
 	var lab_row = HBoxContainer.new()
 	column.add_child(lab_row)
 	slot_picker = OptionButton.new()
@@ -123,7 +126,31 @@ func _ready() -> void:
 	var help = Label.new()
 	help.text = "Wheel: zoom | Right drag: pan | Left click: inspect"
 	column.add_child(help)
+	history_panel = PanelContainer.new()
+	layer.add_child(history_panel)
+	history_panel.position = Vector2(16,16)
+	var timeline = VBoxContainer.new()
+	history_panel.add_child(timeline)
+	history_label = Label.new()
+	timeline.add_child(history_label)
+	_button(timeline,"Close history",_toggle_history)
+	history_panel.hide()
 	_refresh()
+
+func _toggle_history() -> void:
+	history_panel.visible = not history_panel.visible
+	if history_panel.visible:
+		_refresh_history()
+
+func _refresh_history() -> void:
+	var lines: PackedStringArray = ["ORGANISM HISTORY  |  Seed %d" % model.seed_value,"Tick      Nodes      Bits      Work      Infected"]
+	for i in range(maxi(0,model.history.size()-12),model.history.size()):
+		var s: Dictionary = model.history[i]
+		lines.append("%d       %d       %d       %d       %d" % [s.tick,s.components,s.bits,s.work,s.infected])
+	lines.append("Recent events:")
+	for i in range(mini(8,model.events.size())):
+		lines.append(model.events[i])
+	history_label.text = "\n".join(lines)
 
 func _button(parent: Control, caption: String, action: Callable) -> Button:
 	var b = Button.new()
@@ -245,6 +272,9 @@ func _refresh() -> void:
 	hud.text += "\nFe %d C %d Co %d Ni %d | %.1f ticks/s%s" % [model.stock[3],model.stock[4],model.stock[5],model.stock[6],measured_tps," MAX" if max_mode else ""]
 	hud.text += "\nPower %.1f generated | %.1f used | %.1f stored" % [model.power.generated,model.power.used,model.power.stored_after]
 	hud.text += "\nSlot: %s | Blueprints: %d | MK II: %d/%d trials" % [slot_picker.get_item_text(active_slot),Model.COST.size() if model.blueprint_unlocked("processor_mk2") else Model.COST.size()-1, model.research.trial_samples, Model.RESEARCH_SAMPLES]
+	hud.text += "\nProspected %d | Failover routes %d" % [model.prospect_total,model.reroutes]
+	if history_panel.visible:
+		_refresh_history()
 	hud.text += "\nInfected %d | Detected %d | Recovered %d | Last peak %d" % [model.infected_count(),model.outbreak.detected,model.outbreak.recovered,model.outbreak.last_peak]
 	for i in range(blueprint_picker.item_count):
 		var kind: String = blueprint_picker.get_item_metadata(i)
@@ -309,6 +339,16 @@ func _draw() -> void:
 	var half: Vector2 = get_viewport_rect().size / camera.zoom / 2.0 + Vector2.ONE*CELL*2
 	var visible_rect = Rect2(camera.position-half,half*2.0)
 	var detail: bool = camera.zoom.x > 0.25
+	if overlay == 4:
+		for pos in model.deposits:
+			if model.occupied.has(pos):
+				continue
+			var point: Vector2 = Vector2(pos)*CELL
+			if visible_rect.has_point(point):
+				var vein: Array = model.deposits[pos]
+				var colors = ["#cd8751","#a1b7f1","#c4cad4"]
+				var tint = Color(colors[vein[0]]) if vein[1] > 0 else Color("#354652")
+				draw_circle(point,5.0,tint)
 	for job in model.jobs:
 		if job.mode == "place":
 			var marker: Vector2 = Vector2(job.pos)*CELL

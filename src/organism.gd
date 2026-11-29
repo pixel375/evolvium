@@ -1,7 +1,12 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 7
+const VERSION = 8
+const PROSPECT_ENERGY = 0.45
+const REROUTE_BITS = 6
+const REROUTE_COPPER = 1
+const HISTORY_CAP = 512
+const HISTORY_INTERVAL = 50
 const INFECTION_NAMES = ["Clean","Parasite","Thermal","Signal disruption"]
 const SECURITY_ENERGY = 0.4
 const IMMUNE_ENERGY = 0.6
@@ -46,6 +51,9 @@ var research: Dictionary = RESEARCH_START.duplicate()
 var inventory: Dictionary = {}
 var jobs: Array = []
 var outbreak: Dictionary = OUTBREAK_START.duplicate()
+var history: Array = []
+var prospect_total: int = 0
+var reroutes: int = 0
 # Diagnostics for the last completed power tick; not inputs to future ticks.
 var power: Dictionary = {"generated": 0.0, "stored_before": 0.0, "stored_after": 0.0, "used": 0.0, "lost": 0.0, "unused": 0.0}
 
@@ -216,12 +224,39 @@ func _finish_construction() -> void:
 		n.action = 1
 	_log("Completed %s: %s" % [job.mode,job.kind])
 
+func _surface_vein(pos: Vector2i) -> Array:
+	var local = RandomNumberGenerator.new()
+	local.seed = hash([seed_value, pos.x, pos.y])
+	return [local.randi_range(0,2), local.randi_range(2,12)]
+
+# Adjacent exploration only; never generate extra material at exhausted sites.
+# Select an available vein of the scarcest basic material without using the
+# simulation RNG. This is a preliminary resource-aware prospecting heuristic.
+func _prospect(n: Dictionary) -> bool:
+	var chosen: Variant = null
+	var best_stock: int = 2147483647
+	for direction in DIRECTIONS:
+		var pos: Vector2i = n.pos + direction
+		if occupied.has(pos) or _reserved_position(pos):
+			continue
+		var vein: Array = deposits.get(pos,[])
+		if vein.is_empty():
+			vein = _surface_vein(pos)
+		if vein[1] <= 0:
+			continue
+		if stock[vein[0]] < best_stock:
+			best_stock = stock[vein[0]]
+			chosen = pos
+	if chosen == null:
+		return false
+	_mine(chosen)
+	prospect_total += 1
+	return true
+
 func _mine(pos: Vector2i) -> void:
 	# Stable, finite deposits sampled only when a location is reached.
 	if not deposits.has(pos):
-		var local = RandomNumberGenerator.new()
-		local.seed = hash([seed_value, pos.x, pos.y])
-		deposits[pos] = [local.randi_range(0,2), local.randi_range(2,12)]
+		deposits[pos] = _surface_vein(pos)
 	var deposit: Array = deposits[pos]
 	if deposit[1] > 0:
 		deposit[1] -= 1
@@ -421,7 +456,7 @@ func _outbreak_finish() -> void:
 		outbreak.started = -1
 		_log("Outbreak ended: %d ticks, peak %d" % [outbreak.last_duration,outbreak.last_peak])
 
-func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
+func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prospect: bool = false) -> void:
 	var incoming: Array[float] = []
 	incoming.resize(nodes.size())
 	incoming.fill(0.0)
@@ -529,6 +564,10 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 			remaining -= 0.25
 			used += 0.25
 			_mine(n.pos)
+		if allow_prospect and not n.isolated and tick % 5 == 0 and remaining >= PROSPECT_ENERGY and (stock[0] <= 8 or stock[1] <= 3 or stock[2] <= 2):
+			if _prospect(n):
+				remaining -= PROSPECT_ENERGY
+				used += PROSPECT_ENERGY
 		var build_cost: float = 0.0 if n.isolated else _construction_energy(id,remaining)
 		remaining -= build_cost
 		used += build_cost
@@ -557,12 +596,58 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 				_log("Component #%d failed" % id)
 		power.stored_after += n.charge
 
+# Reconnect a stranded node to an older adjacent powered node. Older IDs
+# preserve the topological order and guarantee no cycles. This is a single
+# active parent failover, not a simultaneous multi-path power network.
+func try_reroute(id: int) -> bool:
+	if id <= 0 or id >= nodes.size() or bits < REPAIR_BITS+REROUTE_BITS or stock[0] < REPAIR_COPPER+REROUTE_COPPER:
+		return false
+	var n: Dictionary = nodes[id]
+	if n.retired or n.health <= 0.0 or n.isolated:
+		return false
+	var previous: Dictionary = nodes[n.parent]
+	if previous.health > 0.0 and previous.energy >= 0.1:
+		return false
+	for job in jobs:
+		if job.mode == "replace" and job.target == id:
+			return false
+	var best: int = -1
+	var best_energy: float = 1.0
+	for direction in DIRECTIONS:
+		var pos: Vector2i = n.pos + direction
+		var candidate: int = occupied.get(pos,-1)
+		if candidate < 0 or candidate >= id or candidate == n.parent:
+			continue
+		var p: Dictionary = nodes[candidate]
+		if p.health > 0.0 and not p.isolated and p.infection == 0 and p.energy >= best_energy:
+			best = candidate
+			best_energy = p.energy
+	if best < 0:
+		return false
+	bits -= REROUTE_BITS
+	stock[0] -= REROUTE_COPPER
+	n.parent = best
+	reroutes += 1
+	_log("Rerouted #%d to #%d" % [id,best])
+	return true
+
+func _sample_history() -> void:
+	history.append({"tick":tick,"components":occupied.size(),"bits":bits,"work":work_total,"infected":infected_count(),"prospected":prospect_total,"reroutes":reroutes})
+	if history.size() > HISTORY_CAP:
+		history.pop_front()
+
 func step(allow_growth: bool = true, defense: bool = true) -> void:
 	tick += 1
 	_infection_tick(defense)
-	_power_tick()
+	_power_tick(true,true,allow_growth)
 	_finish_construction()
 	_outbreak_finish()
+	if allow_growth and tick % 12 == 0:
+		for n in nodes:
+			if try_reroute(n.id):
+				break
+	if tick % HISTORY_INTERVAL == 0:
+		_sample_history()
 	# A repair reserve is protected from autonomous expansion.
 	if tick % 8 == 0 and bits >= REPAIR_BITS and stock[0] >= REPAIR_COPPER:
 		for n in nodes:
@@ -649,7 +734,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate()}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes}
 
 func restore(data: Dictionary) -> bool:
 	var legacy: bool = data.get("version") == 1
@@ -658,7 +743,8 @@ func restore(data: Dictionary) -> bool:
 	var old_resources: bool = old_inventory or data.get("version") == 4
 	var old_immune: bool = old_resources or data.get("version") == 5
 	var old_security: bool = old_immune or data.get("version") == 6
-	if (not old_security and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_history: bool = old_security or data.get("version") == 7
+	if (not old_history and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -850,6 +936,28 @@ func restore(data: Dictionary) -> bool:
 			return false
 		if active > 0 and next_outbreak.started < 0:
 			return false
+	var next_history: Array = []
+	var next_prospect: int = 0
+	var next_reroutes: int = 0
+	if not old_history:
+		if not data.get("history") is Array or data.history.size() > HISTORY_CAP:
+			return false
+		for field in ["prospected","reroutes"]:
+			if not data.get(field) is int or data[field] < 0:
+				return false
+		var last_tick: int = -1
+		for sample in data.history:
+			if not sample is Dictionary:
+				return false
+			for field in ["tick","components","bits","work","infected","prospected","reroutes"]:
+				if not sample.get(field) is int or sample[field] < 0:
+					return false
+			if sample.tick <= last_tick or sample.tick > data.tick or sample.components < 1 or sample.infected > sample.components:
+				return false
+			last_tick = sample.tick
+		next_history = data.history.duplicate(true)
+		next_prospect = data.prospected
+		next_reroutes = data.reroutes
 	seed_value = data.seed
 	rng.seed = seed_value
 	rng.state = data.rng
@@ -868,6 +976,9 @@ func restore(data: Dictionary) -> bool:
 	inventory = next_inventory
 	jobs = next_jobs
 	outbreak = next_outbreak
+	history = next_history
+	prospect_total = next_prospect
+	reroutes = next_reroutes
 	occupied = index
 	radius = bound
 	return true
