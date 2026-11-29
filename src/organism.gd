@@ -61,6 +61,14 @@ var child_counts = PackedInt32Array()
 var child_supply = PackedFloat64Array()
 var cooling_buffer = PackedFloat64Array()
 var extractor_total: int = 0
+# Transient cooperative tick state; never serialized mid-tick.
+var step_pending: bool = false
+var step_growth: bool = true
+var power_phase: int = 0
+var power_cursor: int = 0
+var power_adaptive: bool = true
+var power_research: bool = true
+var power_prospect: bool = false
 # Diagnostics for the last completed power tick; not inputs to future ticks.
 var power: Dictionary = {"generated": 0.0, "stored_before": 0.0, "stored_after": 0.0, "used": 0.0, "lost": 0.0, "unused": 0.0}
 
@@ -471,9 +479,10 @@ func _outbreak_finish() -> void:
 		outbreak.started = -1
 		_log("Outbreak ended: %d ticks, peak %d" % [outbreak.last_duration,outbreak.last_peak])
 
-func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prospect: bool = false) -> void:
-	# Each parent has a single equal share, so children can read it by
-	# parent ID instead of allocating and populating an array per component.
+func _power_begin(adaptive: bool, allow_research: bool, allow_prospect: bool) -> void:
+	power_adaptive = adaptive
+	power_research = allow_research
+	power_prospect = allow_prospect
 	var count: int = nodes.size()
 	child_counts.resize(count)
 	child_counts.fill(0)
@@ -481,16 +490,31 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prosp
 	child_supply.fill(0.0)
 	cooling_buffer.resize(count)
 	cooling_buffer.fill(0.0)
-	for n in nodes:
-		if n.retired or n.health <= 0.0 or n.parent < 0:
-			continue
-		child_counts[n.parent] += 1
-		if n.kind == "cooler" and n.energy >= 0.65:
-			cooling_buffer[n.parent] += 1.5
 	power = {"generated": 0.0, "stored_before": 0.0, "stored_after": 0.0, "used": 0.0, "lost": 0.0, "unused": 0.0}
-	for n in nodes:
-		power.stored_before += n.charge
-	for n in nodes:
+	power_cursor = 0
+	power_phase = 1
+
+# Return true only after every component has finished this power tick.
+func _power_advance(limit: int) -> bool:
+	if power_phase == 0:
+		return true
+	var stop: int = mini(nodes.size(),power_cursor+maxi(1,limit))
+	if power_phase == 1:
+		for i in range(power_cursor,stop):
+			var n: Dictionary = nodes[i]
+			power.stored_before += n.charge
+			if n.retired or n.health <= 0.0 or n.parent < 0:
+				continue
+			child_counts[n.parent] += 1
+			if n.kind == "cooler" and n.energy >= 0.65:
+				cooling_buffer[n.parent] += 1.5
+		power_cursor = stop
+		if power_cursor >= nodes.size():
+			power_cursor = 0
+			power_phase = 2
+		return false
+	for i in range(power_cursor,stop):
+		var n: Dictionary = nodes[i]
 		n.security_active = false
 		if n.retired:
 			continue
@@ -558,10 +582,10 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prosp
 		var eligible: bool = false
 		if processing and not n.isolated:
 			_queue_tasks(n, child_counts[id])
-			action = 0 if n.infection == 3 and tick % 2 == 0 else _choose_action(n, remaining, adaptive)
+			action = 0 if n.infection == 3 and tick % 2 == 0 else _choose_action(n, remaining, power_adaptive)
 			n.action = action
 			work_cost = _action_cost(n, action)
-			eligible = allow_research and n.kind == "processor" and action == 1 and context == 0 and research.discovered_tick < 0
+			eligible = power_research and n.kind == "processor" and action == 1 and context == 0 and research.discovered_tick < 0
 			if eligible:
 				# Gather both control and prototype observations. Once one sample
 				# quota is met, preferentially collect the other.
@@ -578,7 +602,7 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prosp
 			remaining -= 0.25
 			used += 0.25
 			_mine(n.pos)
-		if allow_prospect and not n.isolated and tick % 5 == 0 and remaining >= PROSPECT_ENERGY and (stock[0] <= 8 or stock[1] <= 3 or stock[2] <= 2):
+		if power_prospect and not n.isolated and tick % 5 == 0 and remaining >= PROSPECT_ENERGY and (stock[0] <= 8 or stock[1] <= 3 or stock[2] <= 2):
 			var extended: bool = n.kind == "extractor" and remaining >= EXTRACTOR_ENERGY
 			if _prospect(n,extended):
 				var prospect_cost: float = EXTRACTOR_ENERGY if extended else PROSPECT_ENERGY
@@ -599,7 +623,7 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prosp
 		# Heat is driven by local consumption, transmission loss and generation.
 		var retention: float = 0.70 if id == 0 else 0.86
 		n.heat = maxf(20.0,20.0 + (n.heat - 20.0) * retention + used * 0.8 + (loss + link_loss) * 1.2 + generated * 0.12 + infection_heat - cooling_buffer[id])
-		if processing and adaptive and not n.isolated:
+		if processing and power_adaptive and not n.isolated:
 			# Prototype trials do not contaminate estimates for standard actions.
 			if not experimental:
 				_learn(n, context, action, completed, work_cost, before_heat)
@@ -610,6 +634,18 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prosp
 				n.security_active = false
 				_log("Component #%d failed" % id)
 		power.stored_after += n.charge
+	power_cursor = stop
+	if power_cursor >= nodes.size():
+		power_phase = 0
+		power_cursor = 0
+		return true
+	return false
+
+# Headless tests and tools retain the synchronous entry point.
+func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prospect: bool = false) -> void:
+	_power_begin(adaptive,allow_research,allow_prospect)
+	while not _power_advance(4096):
+		pass
 
 # Reconnect a stranded node to an older adjacent powered node. Older IDs
 # preserve the topological order and guarantee no cycles. This is a single
@@ -651,10 +687,32 @@ func _sample_history() -> void:
 	if history.size() > HISTORY_CAP:
 		history.pop_front()
 
-func step(allow_growth: bool = true, defense: bool = true) -> void:
+func begin_step(allow_growth: bool = true, defense: bool = true) -> bool:
+	if step_pending:
+		return false
+	step_pending = true
+	step_growth = allow_growth
 	tick += 1
 	_infection_tick(defense)
-	_power_tick(true,true,allow_growth)
+	_power_begin(true,true,allow_growth)
+	return true
+
+func advance_step(limit: int = 64) -> bool:
+	if not step_pending:
+		return true
+	if not _power_advance(limit):
+		return false
+	_finish_step(step_growth)
+	step_pending = false
+	return true
+
+func step(allow_growth: bool = true, defense: bool = true) -> void:
+	if not begin_step(allow_growth,defense):
+		return
+	while not advance_step(4096):
+		pass
+
+func _finish_step(allow_growth: bool) -> void:
 	_finish_construction()
 	_outbreak_finish()
 	if allow_growth and tick % 12 == 0:
@@ -754,6 +812,8 @@ func snapshot() -> Dictionary:
 		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total}
 
 func restore(data: Dictionary) -> bool:
+	if step_pending:
+		return false
 	var legacy: bool = data.get("version") == 1
 	var old_schema: bool = legacy or data.get("version") == 2
 	var old_inventory: bool = old_schema or data.get("version") == 3

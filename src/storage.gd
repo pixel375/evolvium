@@ -3,6 +3,8 @@ extends RefCounted
 const SAVE_PATH = "user://organism.save"
 
 static func write(model, path: String = SAVE_PATH) -> Error:
+	if model.step_pending:
+		return ERR_BUSY
 	var temp: String = path + ".tmp"
 	var file = FileAccess.open(temp, FileAccess.WRITE)
 	if file == null:

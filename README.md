@@ -27,3 +27,5 @@ Select Lab A or Lab B and choose Clone to empty lab to create an exact independe
 When basic materials run low, powered components can prospect adjacent finite surface deposits. Stranded components may pay for a limited alternative parent connection. History shows periodic organism metrics and recent events; it is bounded, not a permanent archive. The Resources overlay shows discovered deposits outside the occupied circuit as well.
 
 The extractor extends finite surface prospecting to Manhattan distance two at a higher energy cost. The Catalog panel lists recipes, inventory and MK II discovery provenance. Simulation scratch buffers are reused; the HUD updates five times per second.
+
+Simulation ticks can span multiple frames under the selected performance budget. Pause completes the current tick, saves wait for a completed tick, and model-changing actions may need retrying at a boundary. This is cooperative scheduling, not multithreading; large renders and saves can still stall.

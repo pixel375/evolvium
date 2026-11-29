@@ -471,6 +471,35 @@ func _initialize() -> void:
 	branch._power_tick(false,false)
 	check(is_equal_approx(branch.nodes[1].energy,(Model.CORE_POWER-0.15-0.7-0.25)*Model.LINK_EFFICIENCY),"Single live child gets all remaining parent energy")
 	check(branch.nodes[2].energy == 0.0,"Dead child receives no power")
+	# Cooperative execution must preserve exact simulation order, including
+	# RNG, energy accounting, growth, infection, research and history.
+	var sync_sim = Model.new(715)
+	var sliced_sim = Model.new(715)
+	for sim in [sync_sim,sliced_sim]:
+		sim._add(Vector2i.RIGHT,0,"processor")
+		sim._add(Vector2i.DOWN,0,"capacitor")
+		sim._add(Vector2i(2,0),1,"collector")
+		sim.inject_infection(1,2)
+		sim.queue_fabrication("processor")
+	for round_index in range(180):
+		sync_sim.step()
+		check(sliced_sim.begin_step(),"Start sliced tick")
+		check(not sliced_sim.begin_step(),"No nested tick")
+		var chunks: int = 0
+		while not sliced_sim.advance_step(1+round_index%7):
+			chunks += 1
+		check(chunks > 0 and not sliced_sim.step_pending,"Tick completes across chunks")
+		check(sliced_sim.snapshot() == sync_sim.snapshot(),"Sliced and synchronous state match")
+		check(sliced_sim.power == sync_sim.power,"Sliced and synchronous power ledger match")
+	var boundary_path: String = "user://test-tick-boundary.save"
+	check(sliced_sim.begin_step(),"Begin pending save fixture")
+	check(Storage.write(sliced_sim,boundary_path) == ERR_BUSY,"Reject partial tick save")
+	check(not sliced_sim.restore(sync_sim.snapshot()),"Reject restore during active tick")
+	while not sliced_sim.advance_step(2):
+		pass
+	check(Storage.write(sliced_sim,boundary_path) == OK,"Completed tick can be saved")
+	for suffix in ["",".bak",".tmp",".bak.tmp"]:
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(boundary_path+suffix))
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

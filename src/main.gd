@@ -40,6 +40,9 @@ var history_panel: PanelContainer
 var ui_elapsed: float = 0.0
 var discovery_panel: PanelContainer
 var discovery_label: Label
+var save_requested: bool = false
+var last_tick_ms: float = 0.0
+var tick_cpu_us: int = 0
 
 func _ready() -> void:
 	var fresh = Model.new(int(Time.get_unix_time_from_system()))
@@ -86,7 +89,7 @@ func _ready() -> void:
 	column.add_child(inspect)
 	var experiment = HBoxContainer.new()
 	column.add_child(experiment)
-	_button(experiment, "Disable selected", func(): model.damage(selected))
+	_button(experiment, "Disable selected", _damage_selected)
 	recycle_button = _button(experiment,"Dismantle leaf",_dismantle)
 	var infection_row = HBoxContainer.new()
 	column.add_child(infection_row)
@@ -123,7 +126,7 @@ func _ready() -> void:
 	column.add_child(inventory_label)
 	queue_label = Label.new()
 	column.add_child(queue_label)
-	cancel_button = _button(column,"Cancel first job",func(): model.cancel_job(0))
+	cancel_button = _button(column,"Cancel first job",_cancel_job)
 	status = Label.new()
 	column.add_child(status)
 	status.text = "Save restored" if loaded else ("New organism" if allow_autosave else "Existing save unreadable; saving disabled to preserve files")
@@ -151,6 +154,8 @@ func _ready() -> void:
 	_refresh()
 
 func _toggle_catalog() -> void:
+	if not _at_boundary():
+		return
 	discovery_panel.visible = not discovery_panel.visible
 	history_panel.hide()
 	if discovery_panel.visible:
@@ -175,6 +180,8 @@ func _refresh_catalog() -> void:
 	discovery_label.text = "\n".join(lines)
 
 func _toggle_history() -> void:
+	if not _at_boundary():
+		return
 	history_panel.visible = not history_panel.visible
 	discovery_panel.hide()
 	if history_panel.visible:
@@ -197,12 +204,30 @@ func _button(parent: Control, caption: String, action: Callable) -> Button:
 	parent.add_child(b)
 	return b
 
+func _at_boundary() -> bool:
+	if model.step_pending:
+		status.text = "Finishing simulation tick; retry at the next boundary"
+		return false
+	return true
+
+func _damage_selected() -> void:
+	if _at_boundary():
+		model.damage(selected)
+
+func _cancel_job() -> void:
+	if _at_boundary():
+		model.cancel_job(0)
+
 func _fabrication_request(mode: String) -> void:
+	if not _at_boundary():
+		return
 	var kind: String = blueprint_picker.get_item_metadata(blueprint_picker.selected)
 	var ok: bool = model.queue_fabrication(kind) if mode == "fabricate" else model.queue_install(kind,selected,mode == "replace")
 	status.text = "Job queued" if ok else "Cannot queue: check resources, blueprint, selection and compatibility"
 
 func _inject() -> void:
+	if not _at_boundary():
+		return
 	var ok: bool = model.inject_infection(selected,infection_picker.get_selected_id())
 	status.text = "Simulated infection injected" if ok else "Select a healthy, uninfected component"
 
@@ -211,6 +236,8 @@ func _set_speed(value: float) -> void:
 	speed = value
 
 func _dismantle() -> void:
+	if not _at_boundary():
+		return
 	if model.dismantle(selected):
 		selected = -1
 		status.text = "Component dismantled"
@@ -223,6 +250,14 @@ func _save_current() -> Error:
 	return Storage.write(model,Storage.slot_path(active_slot))
 
 func _save() -> void:
+	if not allow_autosave:
+		status.text = "Save unavailable; existing files protected"
+		return
+	if model.step_pending:
+		save_requested = true
+		status.text = "Save queued for completed tick"
+		return
+	save_requested = false
 	var err: Error = _save_current()
 	status.text = "Saved at tick %d" % model.tick if err == OK else "Save unavailable/error %d" % err
 
@@ -238,9 +273,14 @@ func _activate_slot(slot: int, loaded_model) -> void:
 	ticks_window = 0
 	window_time = 0.0
 	measured_tps = 0.0
+	last_tick_ms = 0.0
+	tick_cpu_us = 0
+	save_requested = false
 	status.text = "Opened %s (paused)" % slot_picker.get_item_text(slot)
 
 func _open_slot() -> void:
+	if not _at_boundary():
+		return
 	var slot: int = slot_picker.selected
 	if slot == active_slot:
 		return
@@ -254,6 +294,8 @@ func _open_slot() -> void:
 	_activate_slot(slot,loaded_model)
 
 func _clone_slot() -> void:
+	if not _at_boundary():
+		return
 	var slot: int = slot_picker.selected
 	if slot <= 0 or slot == active_slot or not allow_autosave:
 		status.text = "Choose an unused laboratory slot"
@@ -276,15 +318,24 @@ func _clone_slot() -> void:
 func _process(delta: float) -> void:
 	elapsed += delta
 	if not paused:
-		accumulator += minf(delta, 0.25) * speed
-		var start: int = Time.get_ticks_usec()
-		var count: int = 0
-		while (max_mode or accumulator >= 0.2) and count < 64 and Time.get_ticks_usec()-start < budget:
-			model.step()
+		accumulator = minf(1.0,accumulator+minf(delta,0.25)*speed)
+	var start: int = Time.get_ticks_usec()
+	var count: int = 0
+	var resumed: bool = model.step_pending
+	while (model.step_pending or (not paused and (max_mode or accumulator >= 0.2))) and count < 64 and Time.get_ticks_usec()-start < budget:
+		var slice_start: int = Time.get_ticks_usec()
+		if not model.step_pending:
+			model.begin_step()
+		var finished: bool = model.advance_step(64)
+		tick_cpu_us += Time.get_ticks_usec()-slice_start
+		if finished:
+			last_tick_ms = float(tick_cpu_us)/1000.0
+			tick_cpu_us = 0
 			accumulator = maxf(0.0,accumulator-0.2)
 			count += 1
 			ticks_window += 1
-		accumulator = minf(accumulator, 1.0)
+			if resumed or save_requested or (autosave >= 30.0 and allow_autosave):
+				break
 	window_time += delta
 	if window_time >= 1.0:
 		measured_tps = float(ticks_window)/window_time
@@ -296,14 +347,15 @@ func _process(delta: float) -> void:
 		var target: float = clampf(minf(view.x,view.y)*0.40/(maxf(3.0,model.radius+1.0)*CELL),0.015,2.2)
 		camera.zoom = camera.zoom.lerp(Vector2.ONE*target,minf(delta*2.0,1.0))
 	autosave += delta
-	if autosave >= 30.0 and allow_autosave:
-		autosave = 0.0
-		_save()
 	ui_elapsed += delta
-	if ui_elapsed >= 0.2:
-		ui_elapsed = 0.0
-		_refresh()
-	queue_redraw()
+	if not model.step_pending:
+		if (autosave >= 30.0 or save_requested) and allow_autosave:
+			autosave = 0.0
+			_save()
+		if ui_elapsed >= 0.2 or resumed:
+			ui_elapsed = 0.0
+			_refresh()
+		queue_redraw()
 
 func _refresh() -> void:
 	hud.text = "Tick %d  |  Components %d  |  Bits %d\nCu %d  Si %d  Al %d  |  Work %d  |  Repairs %d\n%s  %.0fx  |  %s" % [
@@ -311,6 +363,7 @@ func _refresh() -> void:
 		model.work_total,model.repairs,"Paused" if paused else "Running",speed,
 		model.events[0] if not model.events.is_empty() else "Core awakened"]
 	hud.text += "\nFe %d C %d Co %d Ni %d | %.1f ticks/s%s" % [model.stock[3],model.stock[4],model.stock[5],model.stock[6],measured_tps," MAX" if max_mode else ""]
+	hud.text += "\nLast tick CPU %.2f ms" % last_tick_ms
 	hud.text += "\nPower %.1f generated | %.1f used | %.1f stored" % [model.power.generated,model.power.used,model.power.stored_after]
 	hud.text += "\nSlot: %s | Blueprints: %d | MK II: %d/%d trials" % [slot_picker.get_item_text(active_slot),Model.COST.size() if model.blueprint_unlocked("processor_mk2") else Model.COST.size()-1, model.research.trial_samples, Model.RESEARCH_SAMPLES]
 	hud.text += "\nProspected %d (extractor %d) | Failover %d" % [model.prospect_total,model.extractor_total,model.reroutes]
@@ -368,7 +421,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			camera.zoom = Vector2.ONE * clampf(camera.zoom.x*factor,0.015,5.0)
 			camera.force_update_scroll()
 			camera.position += before-get_global_mouse_position()
-		elif event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		elif event.pressed and event.button_index == MOUSE_BUTTON_LEFT and not model.step_pending:
 			var p: Vector2i = Vector2i((get_global_mouse_position()/CELL).round())
 			selected = model.occupied.get(p,-1)
 	elif event is InputEventMouseMotion and dragging:
@@ -377,7 +430,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		paused = not paused
 
 func _draw() -> void:
-	if camera == null:
+	if camera == null or model.step_pending:
 		return
 	var half: Vector2 = get_viewport_rect().size / camera.zoom / 2.0 + Vector2.ONE*CELL*2
 	var visible_rect = Rect2(camera.position-half,half*2.0)
@@ -446,4 +499,6 @@ func _draw() -> void:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST and is_instance_valid(status) and allow_autosave:
+		while model.step_pending:
+			model.advance_step(4096)
 		_save()
