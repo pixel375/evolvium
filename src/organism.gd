@@ -1,13 +1,16 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 2
+const VERSION = 3
+const RESEARCH_SAMPLES = 8
+const MK2_COST = 0.55
+const RESEARCH_START = {"standard_samples": 0, "trial_samples": 0, "standard_energy": 0.0, "trial_energy": 0.0, "inventor": -1, "discovered_tick": -1}
 const TASK_CAP = 6
 const ACTION_COST = [0.0, 0.7, 1.6]
 const ACTION_CAPACITY = [0, 1, 2]
 const ACTION_NAMES = ["idle", "efficient", "burst"]
 const DIRECTIONS = [Vector2i(1,0), Vector2i(0,1), Vector2i(-1,0), Vector2i(0,-1)]
-const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0], "collector": [24, 3, 2, 3]}
+const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0], "collector": [24, 3, 2, 3], "processor_mk2": [28, 5, 4, 2]}
 const REPAIR_BITS = 12
 const REPAIR_COPPER = 2
 const CORE_POWER = 18.0
@@ -27,6 +30,7 @@ var events: Array = []
 var work_total: int = 0
 var repairs: int = 0
 var radius: float = 0.0
+var research: Dictionary = RESEARCH_START.duplicate()
 # Diagnostics for the last completed power tick; not inputs to future ticks.
 var power: Dictionary = {"generated": 0.0, "stored_before": 0.0, "stored_after": 0.0, "used": 0.0, "lost": 0.0, "unused": 0.0}
 
@@ -41,6 +45,11 @@ func _add(pos: Vector2i, parent: int, kind: String) -> void:
 		"heat": 20.0, "energy": 0.0, "born": tick, "work": 0, "charge": 0.0,
 		"tasks": [0, 0], "completed": [0, 0], "policy": [0.0,0.0,0.0,0.0,0.0,0.0],
 		"trials": [0,0,0,0,0,0], "action": 1})
+	# Inherit estimates, never the parent’s observation counts or completed work.
+	if parent >= 0 and is_processor(kind) and is_processor(nodes[parent].kind):
+		for i in range(6):
+			if nodes[parent].trials[i] >= 3:
+				nodes[id].policy[i] = nodes[parent].policy[i] * 0.75
 	occupied[pos] = id
 	radius = maxf(radius, Vector2(pos).length())
 
@@ -49,8 +58,14 @@ func _log(message: String) -> void:
 	if events.size() > 30:
 		events.pop_back()
 
+static func is_processor(kind: String) -> bool:
+	return kind in ["core", "processor", "processor_mk2"]
+
+func blueprint_unlocked(kind: String) -> bool:
+	return COST.has(kind) and (kind != "processor_mk2" or research.discovered_tick >= 0)
+
 func _can_build(kind: String) -> bool:
-	if not COST.has(kind):
+	if not blueprint_unlocked(kind):
 		return false
 	var cost: Array = COST[kind]
 	if bits < cost[0] + REPAIR_BITS or stock[0] < cost[1] + REPAIR_COPPER:
@@ -80,14 +95,19 @@ func _mine(pos: Vector2i) -> void:
 # Each processing chip learns an action value for cool and hot contexts.
 # Task queues model diagnostic and signal verification demand; this is not
 # arbitrary host CPU work, and no work reward is paid without a queued task.
-func _choose_action(n: Dictionary, remaining: float) -> int:
+func _action_cost(n: Dictionary, action: int) -> float:
+	if n.kind == "processor_mk2" and action == 1:
+		return MK2_COST
+	return ACTION_COST[action]
+
+func _choose_action(n: Dictionary, remaining: float, adaptive: bool = true) -> int:
 	var context: int = 3 if n.heat >= 38.0 else 0
 	var feasible: Array[int] = [0]
 	var demand: int = n.tasks[0] + n.tasks[1]
 	for action in [1,2]:
-		if remaining >= ACTION_COST[action] and demand >= ACTION_CAPACITY[action]:
+		if remaining >= _action_cost(n, action) and demand >= ACTION_CAPACITY[action]:
 			feasible.append(action)
-	if n.kind == "core":
+	if n.kind == "core" or not adaptive:
 		return 1 if feasible.has(1) else 0
 	if rng.randf() < 0.12:
 		return feasible[rng.randi_range(0, feasible.size()-1)]
@@ -128,7 +148,27 @@ func _complete_tasks(n: Dictionary, capacity: int) -> int:
 	bits += done
 	return done
 
-func _power_tick() -> void:
+# A bounded, predefined design experiment: standard and prototype efficient
+# actions have equal task capacity. Only actual completed cool-context jobs
+# count, and only the prototype's modeled energy consumption is different.
+func _record_trial(n: Dictionary, experimental: bool, energy: float) -> void:
+	if research.discovered_tick >= 0:
+		return
+	if experimental:
+		research.trial_samples += 1
+		research.trial_energy += energy
+	else:
+		research.standard_samples += 1
+		research.standard_energy += energy
+	if research.standard_samples >= RESEARCH_SAMPLES and research.trial_samples >= RESEARCH_SAMPLES:
+		var standard: float = research.standard_energy / float(research.standard_samples)
+		var trial: float = research.trial_energy / float(research.trial_samples)
+		if trial < standard * 0.90:
+			research.inventor = n.id
+			research.discovered_tick = tick
+			_log("Discovered efficient processor MK II (%.1f%% energy saving)" % [100.0 * (1.0-trial/standard)])
+
+func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 	var incoming: Array[float] = []
 	incoming.resize(nodes.size())
 	incoming.fill(0.0)
@@ -180,15 +220,26 @@ func _power_tick() -> void:
 				var released: float = minf(n.charge, 2.0 - remaining)
 				n.charge -= released
 				remaining += released
-		var processing: bool = n.kind == "processor" or n.kind == "core"
+		var processing: bool = is_processor(n.kind)
+		var experimental: bool = false
+		var eligible: bool = false
 		if processing:
 			_queue_tasks(n, children[id].size())
-			action = _choose_action(n, remaining)
+			action = _choose_action(n, remaining, adaptive)
 			n.action = action
-			work_cost = ACTION_COST[action]
+			work_cost = _action_cost(n, action)
+			eligible = allow_research and n.kind == "processor" and action == 1 and context == 0 and research.discovered_tick < 0
+			if eligible:
+				# Gather both control and prototype observations. Once one sample
+				# quota is met, preferentially collect the other.
+				experimental = research.trial_samples < RESEARCH_SAMPLES and (research.standard_samples >= RESEARCH_SAMPLES or rng.randf() < 0.2)
+				if experimental:
+					work_cost = MK2_COST
 			remaining -= work_cost
 			used += work_cost
 			completed = _complete_tasks(n, ACTION_CAPACITY[action])
+			if eligible and completed == 1:
+				_record_trial(n, experimental, work_cost)
 		# Every powered component can access its local deposit in this prototype.
 		if tick % 3 == 0 and remaining >= 0.25:
 			remaining -= 0.25
@@ -207,8 +258,10 @@ func _power_tick() -> void:
 		# Heat is driven by local consumption, transmission loss and generation.
 		var retention: float = 0.70 if id == 0 else 0.86
 		n.heat = 20.0 + (n.heat - 20.0) * retention + used * 0.8 + (loss + link_loss) * 1.2 + generated * 0.12
-		if processing:
-			_learn(n, context, action, completed, work_cost, before_heat)
+		if processing and adaptive:
+			# Prototype trials do not contaminate estimates for standard actions.
+			if not experimental:
+				_learn(n, context, action, completed, work_cost, before_heat)
 		if n.heat > 48.0:
 			n.health = maxf(0.0, n.health - (n.heat - 48.0) * 0.08)
 			if n.health == 0.0:
@@ -246,6 +299,8 @@ func step() -> void:
 		elif rng.randf() < 0.15:
 			kind = "capacitor"
 		# Alternative affordable designs can keep expansion going.
+		if kind == "processor" and blueprint_unlocked("processor_mk2"):
+			kind = "processor_mk2"
 		for candidate in [kind, "processor", "collector", "capacitor", "resistor"]:
 			if _can_build(candidate):
 				_pay(candidate)
@@ -262,11 +317,12 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate()}
 
 func restore(data: Dictionary) -> bool:
 	var legacy: bool = data.get("version") == 1
-	if (not legacy and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_schema: bool = legacy or data.get("version") == 2
+	if (not old_schema and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != 3:
@@ -281,6 +337,26 @@ func restore(data: Dictionary) -> bool:
 			return false
 	if not data.get("deposits") is Dictionary or not data.get("events") is Array:
 		return false
+	var next_research: Dictionary = RESEARCH_START.duplicate()
+	if not old_schema:
+		if not data.get("research") is Dictionary:
+			return false
+		next_research = data.research.duplicate()
+		for key in ["standard_samples","trial_samples","inventor","discovered_tick"]:
+			if not next_research.get(key) is int:
+				return false
+		for key in ["standard_energy","trial_energy"]:
+			if not next_research.get(key) is float or not is_finite(next_research[key]) or next_research[key] < 0.0:
+				return false
+		if next_research.standard_samples < 0 or next_research.trial_samples < 0:
+			return false
+		if next_research.discovered_tick < -1 or next_research.discovered_tick > data.tick:
+			return false
+		if next_research.discovered_tick == -1:
+			if next_research.inventor != -1:
+				return false
+		elif next_research.inventor <= 0 or next_research.inventor >= incoming.size() or next_research.standard_samples < RESEARCH_SAMPLES or next_research.trial_samples < RESEARCH_SAMPLES:
+			return false
 	var index: Dictionary = {}
 	var bound: float = 0.0
 	for i in range(incoming.size()):
@@ -295,6 +371,8 @@ func restore(data: Dictionary) -> bool:
 		elif n.parent < 0 or n.parent >= i or not COST.has(n.kind):
 			return false
 		elif (n.pos - incoming[n.parent].pos).length_squared() != 1:
+			return false
+		if n.kind == "processor_mk2" and next_research.discovered_tick < 0:
 			return false
 		if index.has(n.pos):
 			return false
@@ -345,6 +423,7 @@ func restore(data: Dictionary) -> bool:
 	events = data.events.duplicate()
 	work_total = data.work
 	repairs = data.repairs
+	research = next_research
 	occupied = index
 	radius = bound
 	return true

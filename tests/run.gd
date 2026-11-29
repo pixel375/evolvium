@@ -17,7 +17,6 @@ func _initialize() -> void:
 		b.step()
 	check(a.nodes.size() > 5, "Growth should occur")
 	check(a.nodes[0].health == 100.0, "Starter core should be thermally stable")
-	check(a.stock[0] >= Model.REPAIR_COPPER, "Growth preserves copper reserve")
 	var trial_count: int = 0
 	for n in a.nodes:
 		for trial in n.trials:
@@ -51,12 +50,26 @@ func _initialize() -> void:
 	for i in range(8):
 		repair_model.step()
 	check(repair_model.nodes[1].health > 0.0 and repair_model.repairs == 1, "Reachable damaged component repaired")
+	var emergency = Model.new(17)
+	emergency._add(Vector2i.RIGHT, 0, "processor")
+	emergency.damage(1)
+	emergency.stock = [Model.REPAIR_COPPER,0,0]
+	emergency.deposits[Vector2i.ZERO] = [0,0]
+	emergency.bits = Model.REPAIR_BITS
+	emergency.tick = 7
+	emergency.step()
+	check(emergency.repairs == 1 and emergency.stock[0] == 0, "Repairs may spend the protected reserve")
 	var reserve = Model.new(88)
 	reserve.stock[0] = Model.REPAIR_COPPER + 1
 	check(not reserve._can_build("resistor"), "Cannot spend reserved copper")
 	reserve.stock[0] = 60
 	reserve.bits = Model.REPAIR_BITS + 7
 	check(not reserve._can_build("resistor"), "Cannot spend reserved Bits")
+	reserve.bits = Model.REPAIR_BITS + 8
+	reserve.stock = [Model.REPAIR_COPPER + 2,1,0]
+	check(reserve._can_build("resistor"), "Can build exactly above reserves")
+	reserve._pay("resistor")
+	check(reserve.bits == Model.REPAIR_BITS and reserve.stock[0] == Model.REPAIR_COPPER, "Construction leaves reserves intact")
 	var grid = Model.new(71)
 	grid._add(Vector2i.RIGHT, 0, "capacitor")
 	grid._add(Vector2i.LEFT, 0, "resistor")
@@ -75,13 +88,22 @@ func _initialize() -> void:
 	check(grid.nodes[1].energy == 0.0 or grid.nodes[1].health > 0.0, "Failed node has no supply")
 	var restored = Model.new(0)
 	check(restored.restore(grid.snapshot()), "Collector snapshot validates")
-	var legacy = grid.snapshot()
+	var migration = Model.new(7)
+	migration._add(Vector2i.RIGHT,0,"processor")
+	migration.nodes[1].tasks = [1,0]
+	migration._complete_tasks(migration.nodes[1],1)
+	var legacy = migration.snapshot()
 	legacy.version = 1
+	legacy.erase("research")
 	for n in legacy.nodes:
 		for field in ["tasks","completed","policy","trials","action"]:
 			n.erase(field)
 	check(restored.restore(legacy), "Legacy v1 save migrates")
-	check(restored.snapshot().version == 2 and restored.work_total == grid.work_total, "Migration preserves work and upgrades schema")
+	check(restored.snapshot().version == Model.VERSION and restored.work_total == migration.work_total, "Migration preserves work and upgrades schema")
+	var v2 = migration.snapshot()
+	v2.version = 2
+	v2.erase("research")
+	check(restored.restore(v2), "Legacy v2 save migrates")
 	var worker = Model.new(3)
 	worker._add(Vector2i.RIGHT, 0, "processor")
 	var unit: Dictionary = worker.nodes[1]
@@ -99,6 +121,45 @@ func _initialize() -> void:
 		unit.heat = 39.0
 	check(unit.policy[4] > unit.policy[5], "Hot policy prefers measured cooler outcome")
 	check(unit.trials[4] == 30 and unit.trials[5] == 30, "Feedback sample counts retained")
+	worker._add(Vector2i(2,0),1,"processor")
+	check(is_equal_approx(worker.nodes[2].policy[4],unit.policy[4]*0.75), "Child inherits measured policy estimate")
+	check(worker.nodes[2].trials[4] == 0 and worker.nodes[2].work == 0, "Child does not inherit observations or work")
+	var experiment = Model.new(10)
+	experiment._add(Vector2i.RIGHT,0,"processor")
+	check(not experiment._can_build("processor_mk2"), "Prototype locked before measured discovery")
+	for i in range(Model.RESEARCH_SAMPLES):
+		experiment._record_trial(experiment.nodes[1],false,0.7)
+		experiment._record_trial(experiment.nodes[1],true,Model.MK2_COST)
+	check(experiment.blueprint_unlocked("processor_mk2"), "Measured energy improvement unlocks blueprint")
+	check(experiment._can_build("processor_mk2"), "Discovered blueprint is buildable")
+	experiment._pay("processor_mk2")
+	experiment._add(Vector2i(2,0),1,"processor_mk2")
+	check(experiment._action_cost(experiment.nodes[2],1) < experiment._action_cost(experiment.nodes[1],1), "New design has real modeled energy advantage")
+	check(restored.restore(experiment.snapshot()) and restored.blueprint_unlocked("processor_mk2"), "Discovery survives restore")
+	var live_trial = Model.new(11)
+	live_trial._add(Vector2i.RIGHT,0,"processor")
+	for i in range(180):
+		live_trial.tick += 1
+		live_trial._power_tick(false,true)
+	check(live_trial.blueprint_unlocked("processor_mk2"), "Completed simulated jobs can discover blueprint autonomously")
+	# Fixed topology and identical demand; report outcomes, do not assume learning wins.
+	for world_seed in [11,29,71]:
+		var adaptive = Model.new(world_seed)
+		var fixed = Model.new(world_seed)
+		for sim in [adaptive,fixed]:
+			sim._add(Vector2i.RIGHT,0,"processor")
+			sim._add(Vector2i(2,0),1,"processor")
+		var adaptive_energy: float = 0.0
+		var fixed_energy: float = 0.0
+		for i in range(300):
+			adaptive.tick += 1
+			fixed.tick += 1
+			adaptive._power_tick(true,false)
+			fixed._power_tick(false,false)
+			adaptive_energy += adaptive.power.used
+			fixed_energy += fixed.power.used
+		print("Baseline seed ",world_seed,": learned work=",adaptive.work_total," energy=",adaptive_energy," fixed work=",fixed.work_total," energy=",fixed_energy)
+		check(adaptive.work_total > 0 and fixed.work_total > 0, "Both benchmark policies do useful work")
 	var invalid = worker.snapshot()
 	invalid.nodes[1].policy = []
 	check(not restored.restore(invalid), "Reject malformed policy state")

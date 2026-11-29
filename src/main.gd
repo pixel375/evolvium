@@ -97,12 +97,13 @@ func _refresh() -> void:
 		model.work_total,model.repairs,"Paused" if paused else "Running",speed,
 		model.events[0] if not model.events.is_empty() else "Core awakened"]
 	hud.text += "\nPower %.1f generated | %.1f used | %.1f stored" % [model.power.generated,model.power.used,model.power.stored_after]
+	hud.text += "\nBlueprints: %d | MK II research: %d/%d trials" % [5 if model.blueprint_unlocked("processor_mk2") else 4, model.research.trial_samples, Model.RESEARCH_SAMPLES]
 	inspect.text = "Select a component to inspect"
 	if selected >= 0 and selected < model.nodes.size():
 		var n: Dictionary = model.nodes[selected]
 		inspect.text = "#%d %s | Health %.0f%% | Heat %.1f | Supply %.2f\nAge %d ticks | Work %d | Charge %.1f" % [
 			n.id,n.kind,n.health,n.heat,n.energy,model.tick-n.born,n.work,n.charge]
-		if n.kind == "processor" or n.kind == "core":
+		if Model.is_processor(n.kind):
 			inspect.text += "\nTasks: %d diagnostic / %d signal pending | %s" % [n.tasks[0],n.tasks[1],Model.ACTION_NAMES[n.action]]
 			inspect.text += "\nCompleted: %d diagnostic / %d signal" % [n.completed[0],n.completed[1]]
 
@@ -150,6 +151,7 @@ func _draw() -> void:
 			"capacitor": color = Color("#6c9ef2")
 			"resistor": color = Color("#d2ac6a")
 			"collector": color = Color("#83d58b")
+			"processor_mk2": color = Color("#b28bff")
 		if n.health <= 0.0:
 			color = Color("#8c3c42")
 		var size: float = 25.0 if n.kind == "core" else 13.0
