@@ -486,6 +486,12 @@ func _refresh() -> void:
 			inspect.text += "\nHub %d/%d committed | %s" % [model.hub_committed(n.id),Model.HUB_CAPACITY," ".join(local)]
 			inspect.text += "\nParts %d/%d committed | %s: %d" % [model.hub_parts_committed(n.id),Model.HUB_PART_CAPACITY,chosen,model.hub_parts[n.id].get(chosen,0)]
 			inspect.text += "\nAuto stock: %s" % model.hub_auto.get(n.id,"off")
+		if n.kind == "generator":
+			inspect.text += "\nAmbient generation: %.1f / %.1f per tick" % [model.generator_output(n.pos) if n.health > 0.0 else 0.0,Model.GENERATOR_POWER]
+		elif n.kind in ["battery","capacitor"]:
+			inspect.text += "\nStored %.2f / %.0f energy" % [n.charge,Model.storage_capacity(n.kind)]
+		elif n.kind == "regulator":
+			inspect.text += "\nOutput cap %.2f per link | %.0f%% transfer efficiency" % [Model.REGULATOR_LIMIT*Model.REGULATOR_EFFICIENCY,100.0*Model.REGULATOR_EFFICIENCY]
 		if n.kind == "security":
 			inspect.text += "\nSecurity monitoring: %s" % ("active" if n.security_active else "inactive")
 		if n.isolated:
@@ -572,6 +578,9 @@ func _draw() -> void:
 			"security": color = Color("#63d7a0")
 			"extractor": color = Color("#db9c5f")
 			"hub": color = Color("#e4b5ff")
+			"generator": color = Color("#f3c96e")
+			"battery": color = Color("#a5d95d")
+			"regulator": color = Color("#7ebdff")
 		match overlay:
 			1: color = Color("#36b7ec").lerp(Color("#ff5539"),clampf((n.heat-20.0)/35.0,0.0,1.0))
 			2: color = Color("#263741").lerp(Color("#ffe58c"),clampf(n.energy/12.0,0.0,1.0))

@@ -708,6 +708,68 @@ func _initialize() -> void:
 		v11.erase(field)
 	check(restored.restore(v11) and restored.hub_auto.is_empty() and restored.auto_orders == 0,"v11 preserves inventory with automation off")
 	print("Parallel fabrication benchmark: two 100-unit jobs completed in 100 ticks; second same-worker job waiting")
+	# Independent generation cannot be confused with stored-energy release.
+	var microgrid = Model.new(76)
+	microgrid._add(Vector2i.RIGHT,0,"processor")
+	microgrid._add(Vector2i(2,0),1,"generator")
+	microgrid._add(Vector2i(3,0),2,"processor")
+	microgrid.damage(1)
+	var generated_sum: float = 0.0
+	var child_work: int = 0
+	for i in range(Model.GENERATOR_PERIOD):
+		microgrid.tick = i+1
+		microgrid._power_tick(false,false)
+		generated_sum += microgrid.power.generated-Model.CORE_POWER
+		var ledger_micro: Dictionary = microgrid.power
+		check(absf(ledger_micro.generated+ledger_micro.stored_before-ledger_micro.used-ledger_micro.lost-ledger_micro.unused-ledger_micro.stored_after)<0.00001,"Regional generation ledger")
+		child_work = microgrid.nodes[3].work
+	check(is_equal_approx(generated_sum,Model.GENERATOR_POWER*Model.GENERATOR_ON),"Independent generator follows finite duty cycle")
+	check(child_work > 0,"Independent generator powers isolated downstream work")
+	microgrid.damage(2)
+	microgrid._power_tick(false,false)
+	check(is_equal_approx(microgrid.power.generated,Model.CORE_POWER) and microgrid.nodes[3].energy == 0.0,"Failed generator cannot produce energy")
+	# Charge through a real powered link, then bridge a parent failure.
+	var reserve_grid = Model.new(88)
+	reserve_grid._add(Vector2i.RIGHT,0,"processor")
+	reserve_grid._add(Vector2i(2,0),1,"battery")
+	reserve_grid._add(Vector2i(3,0),2,"processor")
+	for i in range(30):
+		reserve_grid.tick = i+1
+		reserve_grid._power_tick(false,false)
+		var ledger_battery: Dictionary = reserve_grid.power
+		check(absf(ledger_battery.generated+ledger_battery.stored_before-ledger_battery.used-ledger_battery.lost-ledger_battery.unused-ledger_battery.stored_after)<0.00001,"Battery charge ledger")
+	check(reserve_grid.nodes[2].charge > 8.0 and reserve_grid.nodes[2].charge <= Model.BATTERY_CAPACITY+0.000001,"Advanced battery charges within capacity")
+	var battery_saved = Model.new(0)
+	check(battery_saved.restore(reserve_grid.snapshot()),"Charged battery restores")
+	reserve_grid.damage(1)
+	var charge_before: float = reserve_grid.nodes[2].charge
+	reserve_grid.tick += 1
+	reserve_grid._power_tick(false,false)
+	check(reserve_grid.nodes[2].charge < charge_before and reserve_grid.nodes[3].energy > 0.0,"Battery bridges upstream power failure")
+	check(is_equal_approx(reserve_grid.power.generated,Model.CORE_POWER),"Battery discharge is not generation")
+	var outage_ledger: Dictionary = reserve_grid.power
+	check(absf(outage_ledger.generated+outage_ledger.stored_before-outage_ledger.used-outage_ledger.lost-outage_ledger.unused-outage_ledger.stored_after)<0.00001,"Battery discharge ledger")
+	for i in range(20):
+		reserve_grid.tick += 1
+		reserve_grid._power_tick(false,false)
+	check(is_zero_approx(reserve_grid.nodes[2].charge) and reserve_grid.nodes[3].energy == 0.0,"Depleted battery cannot create energy")
+	var invalid_charge = battery_saved.snapshot()
+	invalid_charge.nodes[2].charge = Model.BATTERY_CAPACITY+1.0
+	check(not restored.restore(invalid_charge),"Reject overcharged battery save")
+	var regulated = Model.new(81)
+	regulated._add(Vector2i.RIGHT,0,"regulator")
+	regulated._add(Vector2i(2,0),1,"processor")
+	regulated._add(Vector2i(1,1),1,"processor")
+	regulated.tick = 1
+	regulated._power_tick(false,false)
+	check(is_equal_approx(regulated.nodes[2].energy,Model.REGULATOR_LIMIT*Model.REGULATOR_EFFICIENCY) and is_equal_approx(regulated.nodes[3].energy,regulated.nodes[2].energy),"Regulator caps each downstream supply equally")
+	check(regulated.power.unused > 0.0,"Unsent energy accounted as unused")
+	var regulator_ledger: Dictionary = regulated.power
+	check(absf(regulator_ledger.generated+regulator_ledger.stored_before-regulator_ledger.used-regulator_ledger.lost-regulator_ledger.unused-regulator_ledger.stored_after)<0.00001,"Regulated distribution ledger")
+	var v12 = auto.snapshot()
+	v12.version = 12
+	check(restored.restore(v12) and restored.snapshot().version == Model.VERSION and restored.hub_auto == auto.hub_auto,"v12 preserves automation state")
+	print("Regional power benchmark: independent generator cycle=",generated_sum," battery charged=",charge_before," regulated per-link=",regulated.nodes[2].energy)
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

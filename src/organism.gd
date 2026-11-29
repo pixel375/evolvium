@@ -1,7 +1,17 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 12
+const VERSION = 13
+const GENERATOR_POWER = 6.0
+const GENERATOR_PERIOD = 30
+const GENERATOR_ON = 20
+const BATTERY_CAPACITY = 24.0
+const BATTERY_CHARGE_RATE = 2.0
+const BATTERY_DISCHARGE_RATE = 3.0
+const BATTERY_EFFICIENCY = 0.85
+const BATTERY_TARGET = 4.0
+const REGULATOR_LIMIT = 4.0
+const REGULATOR_EFFICIENCY = 0.98
 const AUTO_STOCK_TARGET = 2
 const AUTO_INTERVAL = 20
 const AUTO_COPPER_BUFFER = 8
@@ -35,7 +45,7 @@ const ACTION_COST = [0.0, 0.7, 1.6]
 const ACTION_CAPACITY = [0, 1, 2]
 const ACTION_NAMES = ["idle", "efficient", "burst"]
 const DIRECTIONS = [Vector2i(1,0), Vector2i(0,1), Vector2i(-1,0), Vector2i(0,-1)]
-const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0], "collector": [24, 3, 2, 3], "processor_mk2": [28, 5, 4, 2], "cooler": [20, 2, 1, 1, 1, 2, 1, 1], "security": [24, 3, 3, 1, 0, 1, 1, 0], "extractor": [30, 1, 3, 2, 2, 1, 0, 1], "hub": [36, 3, 4, 3, 2, 1, 0, 1]}
+const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0], "collector": [24, 3, 2, 3], "processor_mk2": [28, 5, 4, 2], "cooler": [20, 2, 1, 1, 1, 2, 1, 1], "security": [24, 3, 3, 1, 0, 1, 1, 0], "extractor": [30, 1, 3, 2, 2, 1, 0, 1], "hub": [36, 3, 4, 3, 2, 1, 0, 1], "generator": [42, 3, 4, 4, 3, 2, 1, 1], "battery": [32, 2, 2, 3, 1, 2, 2, 2], "regulator": [26, 2, 3, 2, 1, 1, 0, 1]}
 const REPAIR_BITS = 12
 const REPAIR_COPPER = 2
 const CORE_POWER = 18.0
@@ -711,6 +721,35 @@ func _outbreak_finish() -> void:
 		outbreak.started = -1
 		_log("Outbreak ended: %d ticks, peak %d" % [outbreak.last_duration,outbreak.last_peak])
 
+# Abstract ambient energy cycle. Independent of upstream power and RNG;
+# phase varies deterministically by coordinate, never by real wall time.
+func generator_output(pos: Vector2i) -> float:
+	var phase: int = posmod(tick+3*pos.x+5*pos.y,GENERATOR_PERIOD)
+	return GENERATOR_POWER if phase < GENERATOR_ON else 0.0
+
+static func storage_capacity(kind: String) -> float:
+	match kind:
+		"capacitor": return 8.0
+		"battery": return BATTERY_CAPACITY
+	return 0.0
+
+# Incoming surplus charges the battery before ordinary work. During a
+# shortage it discharges into its own local bus, not an upstream link.
+# Both conversion directions account for losses in the same energy ledger.
+func _battery_exchange(n: Dictionary, remaining: float) -> Array:
+	var loss: float = 0.0
+	if remaining > 6.0:
+		var input: float = minf(BATTERY_CHARGE_RATE,minf(remaining-6.0,maxf(0.0,BATTERY_CAPACITY-n.charge)/BATTERY_EFFICIENCY))
+		n.charge += input*BATTERY_EFFICIENCY
+		remaining -= input
+		loss = input*(1.0-BATTERY_EFFICIENCY)
+	elif remaining < BATTERY_TARGET:
+		var withdrawn: float = minf(n.charge,minf(BATTERY_DISCHARGE_RATE,(BATTERY_TARGET-remaining)/BATTERY_EFFICIENCY))
+		n.charge -= withdrawn
+		remaining += withdrawn*BATTERY_EFFICIENCY
+		loss = withdrawn*(1.0-BATTERY_EFFICIENCY)
+	return [remaining,loss]
+
 func _power_begin(adaptive: bool, allow_research: bool, allow_prospect: bool) -> void:
 	power_adaptive = adaptive
 	power_research = allow_research
@@ -764,6 +803,8 @@ func _power_advance(limit: int) -> bool:
 		elif n.kind == "collector" and supplied >= 0.1:
 			# Abstract environmental energy harvest; requires an upstream signal.
 			generated = COLLECTOR_POWER
+		elif n.kind == "generator":
+			generated = generator_output(n.pos)
 		power.generated += generated
 		var before_heat: float = n.heat
 		var context: int = 3 if before_heat >= 38.0 else 0
@@ -772,9 +813,14 @@ func _power_advance(limit: int) -> bool:
 		var work_cost: float = 0.0
 		var remaining: float = supplied + generated
 		n.energy = remaining
+		var loss: float = 0.0
+		if n.kind == "battery":
+			var exchange: Array = _battery_exchange(n,remaining)
+			n.energy = maxf(n.energy,exchange[0])
+			remaining = exchange[0]
+			loss += exchange[1]
 		var used: float = minf(remaining, 0.15)
 		remaining -= used
-		var loss: float = 0.0
 		var infection_heat: float = 0.0
 		if n.infection > 0:
 			var drain: float = minf(remaining,[0.0,0.85,0.35,0.2][n.infection])
@@ -845,9 +891,15 @@ func _power_advance(limit: int) -> bool:
 		used += build_cost
 		var link_loss: float = 0.0
 		if child_counts[id] > 0:
-			var share: float = remaining / float(child_counts[id])
-			child_supply[id] = share * LINK_EFFICIENCY
-			link_loss = remaining * (1.0 - LINK_EFFICIENCY)
+			var sent: float = remaining
+			var efficiency: float = LINK_EFFICIENCY
+			if n.kind == "regulator":
+				sent = minf(remaining,REGULATOR_LIMIT*float(child_counts[id]))
+				efficiency = REGULATOR_EFFICIENCY
+				power.unused += remaining-sent
+			var share: float = sent / float(child_counts[id])
+			child_supply[id] = share * efficiency
+			link_loss = sent * (1.0 - efficiency)
 		else:
 			power.unused += remaining
 		power.used += used
@@ -1065,7 +1117,8 @@ func restore(data: Dictionary) -> bool:
 	var old_hubs: bool = old_extractor or data.get("version") == 9
 	var old_parts: bool = old_hubs or data.get("version") == 10
 	var old_auto: bool = old_parts or data.get("version") == 11
-	if (not old_auto and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_power: bool = old_auto or data.get("version") == 12
+	if (not old_power and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -1126,6 +1179,8 @@ func restore(data: Dictionary) -> bool:
 		for key in ["health","heat","energy","charge"]:
 			if not n.get(key) is float or not is_finite(n[key]) or n[key] < 0.0:
 				return false
+		if n.charge > storage_capacity(n.kind)+0.000001:
+			return false
 		if n.health > 100.0 or not n.get("work") is int or not n.get("born") is int:
 			return false
 		if n.work < 0 or n.born < 0 or n.born > data.tick:
