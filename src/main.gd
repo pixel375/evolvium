@@ -69,8 +69,12 @@ var inject_button: Button
 var details: Label
 var growth_status: Label
 var deferred_actions: Array[Callable] = []
+var speed_buttons: Array[Button] = []
+var top_panel: PanelContainer
+var bottom_panel: PanelContainer
 
 func _ready() -> void:
+	_install_input_actions()
 	var fresh = Model.new(int(Time.get_unix_time_from_system()))
 	model = fresh
 	var loaded: bool = Storage.load_into(model)
@@ -87,6 +91,7 @@ func _ready() -> void:
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	root.theme = _make_theme()
 	var top = PanelContainer.new()
+	top_panel = top
 	root.add_child(top)
 	top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
 	top.offset_bottom = 56
@@ -99,8 +104,12 @@ func _ready() -> void:
 	toolbar.add_child(title_label)
 	pause_button = _button(toolbar,"Pause",_toggle_pause)
 	for rate in [1,4,16]:
-		_button(toolbar,"%dx" % rate,_set_speed.bind(float(rate)))
-	_button(toolbar,"Max",_set_max)
+		var b: Button = _button(toolbar,"%dx" % rate,_set_speed.bind(float(rate)))
+		b.toggle_mode = true
+		speed_buttons.append(b)
+	var max_button: Button = _button(toolbar,"Max",_set_max)
+	max_button.toggle_mode = true
+	speed_buttons.append(max_button)
 	follow_button = _button(toolbar,"Fit circuit",_fit_circuit)
 	_button(toolbar,"−",_zoom_center.bind(1.0/1.2))
 	_button(toolbar,"+",_zoom_center.bind(1.2))
@@ -112,6 +121,7 @@ func _ready() -> void:
 	_button(toolbar,"Save",_save)
 	dock_button = _button(toolbar,"Hide panel",_toggle_dock)
 	var bottom = PanelContainer.new()
+	bottom_panel = bottom
 	root.add_child(bottom)
 	bottom.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
 	bottom.offset_top = -38
@@ -149,7 +159,7 @@ func _ready() -> void:
 	damage_button = _button(overview,"Disable component",_damage_selected)
 	recycle_button = _button(overview,"Dismantle leaf",_dismantle)
 	power_plan_button = _button(overview,"Plan regional power",_toggle_power_plan)
-	_label(overview).text = "Click a chip to inspect · Wheel to zoom · Drag with right or middle button to pan"
+	_label(overview).text = "Click a chip to inspect. Wheel zooms circuit; right/middle drag or WASD pans. Controller: left stick pan, triggers zoom, D-pad and A navigate controls. Tab cycles focus."
 	var build = _page("Build")
 	_section(build,"BLUEPRINT")
 	blueprint_picker = Choice.new()
@@ -198,6 +208,24 @@ func _ready() -> void:
 	_section(data,"HISTORY")
 	history_label = _label(data)
 	_refresh()
+	pause_button.grab_focus()
+
+func _install_input_actions() -> void:
+	var actions: Array = ["circuit_left","circuit_right","circuit_up","circuit_down","circuit_zoom_in","circuit_zoom_out"]
+	var keys: Array = [KEY_A,KEY_D,KEY_W,KEY_S,KEY_E,KEY_Q]
+	var axes: Array = [JOY_AXIS_LEFT_X,JOY_AXIS_LEFT_X,JOY_AXIS_LEFT_Y,JOY_AXIS_LEFT_Y,JOY_AXIS_TRIGGER_RIGHT,JOY_AXIS_TRIGGER_LEFT]
+	for i in range(actions.size()):
+		var name: String = actions[i]
+		if InputMap.has_action(name):
+			continue
+		InputMap.add_action(name,0.25)
+		var key = InputEventKey.new()
+		key.physical_keycode = keys[i]
+		InputMap.action_add_event(name,key)
+		var axis = InputEventJoypadMotion.new()
+		axis.axis = axes[i]
+		axis.axis_value = -1.0 if i in [0,2] else 1.0
+		InputMap.action_add_event(name,axis)
 
 func _make_theme() -> Theme:
 	var theme = Theme.new()
@@ -232,6 +260,7 @@ func _make_theme() -> Theme:
 
 func _page(page_name: String) -> VBoxContainer:
 	var scroll = ScrollContainer.new()
+	scroll.follow_focus = true
 	scroll.name = page_name
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
@@ -324,6 +353,8 @@ func _run_action(action: Callable) -> void:
 		if deferred_actions.size() < 8:
 			deferred_actions.append(action)
 			status.text = "Action queued for tick boundary"
+		else:
+			status.text = "Action queue full; retry after this tick"
 		return
 	action.call()
 	_refresh_if_ready()
@@ -527,6 +558,15 @@ func _process(delta: float) -> void:
 		measured_tps = float(ticks_window)/window_time
 		window_time = 0.0
 		ticks_window = 0
+	# Directional controls work outside GUI focus; joypad left stick pans
+	# and triggers zoom. D-pad/accept retain normal GUI navigation.
+	var stick: Vector2 = Input.get_vector("circuit_left","circuit_right","circuit_up","circuit_down",0.25)
+	if stick.length_squared() > 0.0:
+		follow = false
+		camera.position += stick*delta*520.0/camera.zoom
+	var zoom_axis: float = Input.get_action_strength("circuit_zoom_in")-Input.get_action_strength("circuit_zoom_out")
+	if absf(zoom_axis) > 0.1:
+		_zoom_center(pow(1.7,zoom_axis*delta))
 	if follow:
 		var view: Vector2 = get_viewport_rect().size
 		var dock_width: float = DOCK_WIDTH if dock.visible else 0.0
@@ -554,8 +594,10 @@ func _process(delta: float) -> void:
 func _refresh() -> void:
 	header.text = "%s  ·  %d chips  ·  %d Bits  ·  %.1f t/s" % ["Paused" if paused else ("MAX" if max_mode else "%.0fx" % speed),model.occupied.size(),model.bits,measured_tps]
 	pause_button.text = "Resume" if paused else "Pause"
+	for i in range(speed_buttons.size()):
+		speed_buttons[i].set_pressed_no_signal((max_mode and i == 3) or (not max_mode and i < 3 and speed == [1.0,4.0,16.0][i]))
 	hud.text = "Tick %d · %d components\nBits %d · Work %d\nCu %d   Si %d   Al %d\nFe %d   C %d   Co %d   Ni %d\nPower %.1f generated / %.1f used\nStored %.1f · Infected %d" % [model.tick,model.occupied.size(),model.bits,model.work_total,model.stock[0],model.stock[1],model.stock[2],model.stock[3],model.stock[4],model.stock[5],model.stock[6],model.power.generated,model.power.used,model.power.stored_after,model.infected_count()]
-	growth_status.text = "Growth constrained: copper reserve exhausted. Surveying finite deposits." if model.stock[0] <= Model.REPAIR_COPPER else "Growth active · Copper available"
+	growth_status.text = "Copper scarce · %d constrained ticks\nEmergency surveys %d · Reclaimed leaves %d" % [model.copper_drought,model.emergency_surveys,model.reclaimed_leaves] if model.stock[0] <= Model.REPAIR_COPPER else "Copper available · Surveys %d · Reclaimed %d" % [model.emergency_surveys,model.reclaimed_leaves]
 	details.text = "Tick CPU %.2f ms · Draw CPU %.2f ms\nRendered %d · Repairs %d\nProspected %d · Reroutes %d\nHubs %d · Auto orders %d\nPower plans %d · Built %d\nDetected %d · Recovered %d\nVariants %d · Extra care %d\nPeer lessons %d/%d" % [last_tick_ms,draw_ms,drawn_items,model.repairs,model.prospect_total,model.reroutes,model.hub_stock.size(),model.auto_orders,model.power_regions.size(),model.power_builds,model.outbreak.detected,model.outbreak.recovered,model.mutation_total,model.intensive_total,model.peer_learned,model.peer_sent]
 	if tabs.current_tab == 3:
 		_refresh_catalog()
@@ -673,8 +715,14 @@ func _unhandled_input(event: InputEvent) -> void:
 			dragging = false
 		else:
 			camera.position -= event.relative/camera.zoom
-	elif event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_SPACE:
-		_toggle_pause()
+	elif event is InputEventKey and event.pressed and not event.echo:
+		match event.keycode:
+			KEY_SPACE: _toggle_pause()
+			KEY_F: _fit_circuit()
+			KEY_H: _toggle_dock()
+			KEY_ESCAPE:
+				selected = -1
+				_refresh_if_ready()
 
 func _draw() -> void:
 	if camera == null or model.step_pending:
@@ -684,6 +732,8 @@ func _draw() -> void:
 	var start: int = Time.get_ticks_usec()
 	drawn_items = 0
 	var detail: bool = camera.zoom.x > 0.25
+	if camera.zoom.x >= 0.45:
+		_draw_board_grid(visible_rect)
 	# Expand by a cell so cardinal links entering the view are included.
 	var lo: Vector2i = Vector2i((visible_rect.position/CELL).floor())-Vector2i.ONE
 	var hi: Vector2i = Vector2i((visible_rect.end/CELL).ceil())+Vector2i.ONE
@@ -752,12 +802,14 @@ func _draw() -> void:
 			color = Color("#8c3c42")
 		var size: float = 30.0 if n.kind == "core" else 19.0
 		var rect = Rect2(p-Vector2.ONE*size/2.0,Vector2.ONE*size)
-		if detail:
+		if detail and overlay == 0:
+			_draw_chip(n,p,rect,color)
+		elif detail:
 			draw_rect(rect,color.darkened(0.70))
 			draw_rect(rect,color,false,1.4)
 		else:
 			draw_rect(rect,color)
-		if detail:
+		if detail and overlay != 0:
 			draw_rect(rect.grow(-3.0),color.darkened(0.50))
 			if camera.zoom.x >= 0.6:
 				for pin in [-1,0,1]:
@@ -769,6 +821,65 @@ func _draw() -> void:
 			draw_rect(rect.grow(4.0),Color("#ffcf66"),false,2.0)
 
 	draw_ms = float(Time.get_ticks_usec()-start)/1000.0
+
+# Subtle board vias are drawn only at close zoom, with bounded visible
+# grid work; functional chips get distinct silhouettes and status LEDs.
+func _draw_board_grid(view: Rect2) -> void:
+	var lo: Vector2i = Vector2i((view.position/CELL).floor())
+	var hi: Vector2i = Vector2i((view.end/CELL).ceil())
+	for y in range(lo.y,hi.y+1):
+		for x in range(lo.x,hi.x+1):
+			var p: Vector2 = Vector2(x,y)*CELL+Vector2.ONE*CELL*0.5
+			draw_circle(p,0.9,Color("#20323c"))
+
+func _draw_chip(n: Dictionary, p: Vector2, rect: Rect2, tint: Color) -> void:
+	var powered: bool = n.health > 0.0 and n.energy > 0.5
+	var color: Color = tint if powered else tint.darkened(0.50)
+	draw_rect(rect.grow(2.0),Color("#080f15"))
+	match n.kind:
+		"capacitor","battery":
+			var body: Rect2 = rect.grow(-1.0)
+			draw_rect(body,Color("#172c36"))
+			draw_rect(body,color,false,1.3)
+			var ratio: float = clampf(n.charge/Model.storage_capacity(n.kind),0.0,1.0)
+			var inner: Rect2 = body.grow(-3.0)
+			draw_rect(Rect2(inner.position+Vector2(0,inner.size.y*(1.0-ratio)),Vector2(inner.size.x,inner.size.y*ratio)),color)
+			draw_line(p+Vector2(-4,-rect.size.y/2.0),p+Vector2(4,-rect.size.y/2.0),color.lightened(0.3),2.0)
+		"collector","generator":
+			draw_circle(p,rect.size.x*0.48,Color("#182d30"))
+			draw_arc(p,rect.size.x*0.44,0.0,TAU,20,color,1.5,true)
+			var phase: float = elapsed*2.0 if powered else 0.0
+			for i in range(3):
+				var angle: float = phase+TAU*float(i)/3.0
+				draw_line(p,p+Vector2.from_angle(angle)*rect.size.x*0.33,color,2.0,true)
+			draw_circle(p,2.0,color)
+		"resistor","regulator":
+			draw_rect(rect,Color("#2a2421"))
+			draw_rect(rect,color,false,1.0)
+			for i in [-1,0,1]:
+				var x: float = p.x+float(i)*rect.size.x*0.24
+				draw_line(Vector2(x,rect.position.y+2),Vector2(x,rect.end.y-2),color,2.5)
+		"extractor","hub":
+			draw_rect(rect,Color("#252b35"))
+			draw_rect(rect,color,false,1.5)
+			for x in [-1,1]:
+				for y in [-1,1]:
+					var q: Vector2 = p+Vector2(x,y)*rect.size.x*0.21
+					draw_rect(Rect2(q-Vector2.ONE*2.4,Vector2.ONE*4.8),color.darkened(0.2))
+		_:
+			draw_rect(rect,Color("#14272d"))
+			draw_rect(rect,color,false,1.4)
+			draw_rect(rect.grow(-4.0),color.darkened(0.58))
+			if n.kind == "core":
+				draw_circle(p,rect.size.x*0.24,color.darkened(0.1))
+				draw_arc(p,rect.size.x*(0.31+0.025*sin(elapsed*3.0)),0.0,TAU,24,color,1.2,true)
+	if camera.zoom.x >= 0.6:
+		for pin in [-1,0,1]:
+			var off: float = float(pin)*rect.size.x/4.0
+			draw_line(Vector2(rect.position.x-3,p.y+off),Vector2(rect.position.x,p.y+off),color,1.3)
+			draw_line(Vector2(rect.end.x,p.y+off),Vector2(rect.end.x+3,p.y+off),color,1.3)
+	var led: Color = Color("#e66464") if n.infection > 0 else (Color("#79ffcf") if powered else Color("#45515a"))
+	draw_circle(rect.position+Vector2(3,3),1.6,led)
 
 func _draw_density(lo: Vector2i, hi: Vector2i) -> void:
 	# One tile per occupied spatial chunk. Density is exact for the full

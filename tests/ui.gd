@@ -61,5 +61,25 @@ func _run() -> void:
 	check(not game.dock.visible,"Panel collapses")
 	game.dock_button.pressed.emit()
 	check(game.dock.visible,"Panel reopens")
+	game.paused = true
+	game.follow = false
+	var old_pos: Vector2 = game.camera.position
+	Input.action_press("circuit_right")
+	game._process(0.1)
+	Input.action_release("circuit_right")
+	check(game.camera.position.x > old_pos.x,"Directional pan action works")
+	var old_zoom: float = game.camera.zoom.x
+	Input.action_press("circuit_zoom_in")
+	game._process(0.1)
+	Input.action_release("circuit_zoom_in")
+	check(game.camera.zoom.x > old_zoom,"Continuous zoom action works")
+	game.speed_buttons[1].pressed.emit()
+	check(game.speed == 4.0 and not game.paused and game.speed_buttons[1].button_pressed,"Speed selection updates mode and highlight")
+	game.paused = true
+	# Actual Steam Deck 16:10 desktop resolution; verify logical layout.
+	root.size = Vector2i(1280,800)
+	await process_frame
+	await process_frame
+	check(game.dock.get_global_rect().end.y <= game.get_viewport_rect().size.y+1.0,"16:10 dock fits logical viewport")
 	print("Graphical input tests: ",failures," failures")
 	quit(0 if failures == 0 else 1)

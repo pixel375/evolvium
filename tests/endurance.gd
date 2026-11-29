@@ -1,0 +1,28 @@
+extends SceneTree
+const Model = preload("res://src/organism.gd")
+func _initialize() -> void:
+	call_deferred("_run")
+
+func _run() -> void:
+	var target: int = 10000
+	for arg in OS.get_cmdline_user_args():
+		if arg.is_valid_int():
+			target = clampi(int(arg),1000,100000)
+	var sim = Model.new(2026)
+	var start: int = Time.get_ticks_usec()
+	for i in range(target):
+		sim.step()
+		var p: Dictionary = sim.power
+		if absf(p.generated+p.stored_before-p.used-p.lost-p.unused-p.stored_after) > 0.002:
+			push_error("Endurance ledger failure at %d" % sim.tick)
+			quit(1)
+			return
+		if (i+1)%1000 == 0:
+			print("Endurance tick=",sim.tick," active=",sim.occupied.size()," historical=",sim.nodes.size()," bits=",sim.bits," copper=",sim.stock[0]," drought=",sim.copper_drought," surveys=",sim.emergency_surveys," reclaimed=",sim.reclaimed_leaves," elapsed_us=",Time.get_ticks_usec()-start)
+			var copy = Model.new(0)
+			if not copy.restore(sim.snapshot()) or copy.snapshot() != sim.snapshot():
+				push_error("Endurance snapshot mismatch at %d" % sim.tick)
+				quit(1)
+				return
+	print("Endurance PASS ticks=",target)
+	quit(0)

@@ -982,6 +982,41 @@ func _initialize() -> void:
 	var survey_before: int = survey.stock[0]
 	check(survey._survey_copper(survey.nodes[1]) and survey._survey_copper(survey.nodes[1]),"Extended survey collects finite copper")
 	check(not survey._survey_copper(survey.nodes[1]) and survey.stock[0] == survey_before+2,"Survey cannot invent copper after depletion")
+	# Scarcity recovery spends no fabricated material; preserve active
+	# loads and reserved infrastructure. Old saves start without debt.
+	var scarce = Model.new(66)
+	scarce._add(Vector2i.RIGHT,0,"processor")
+	scarce._add(Vector2i(2,0),1,"processor")
+	scarce._add(Vector2i.DOWN,0,"processor")
+	scarce.nodes[1].energy = 0.0
+	scarce.nodes[2].energy = 0.0
+	scarce.nodes[3].energy = 2.0
+	scarce.tick = 600
+	scarce.stock[0] = 0
+	scarce.copper_drought = Model.SCARCITY_WAIT
+	check(scarce._reclaim_dormant_leaf(),"Old dormant leaf can be reclaimed")
+	check(scarce.nodes[2].retired and not scarce.nodes[1].retired and not scarce.nodes[3].retired and scarce.stock[0] == 2,"Reclaim respects live load and returns existing recipe fraction")
+	check(scarce.reclaimed_leaves == 1,"Reclaim counter")
+	check(restored.restore(scarce.snapshot()) and restored.snapshot() == scarce.snapshot(),"Scarcity state persists")
+	var old_v16 = scarce.snapshot()
+	old_v16.version = 16
+	for field in ["copper_drought","emergency_surveys","reclaimed_leaves"]:
+		old_v16.erase(field)
+	check(restored.restore(old_v16) and restored.copper_drought == 0 and restored.reclaimed_leaves == 0,"v16 scarcity migration")
+	var bad_scarce = scarce.snapshot()
+	bad_scarce.copper_drought = -1
+	check(not restored.restore(bad_scarce),"Reject invalid drought")
+	var empty_mine = Model.new(2)
+	empty_mine.deposits[Vector2i.ZERO] = [0,0]
+	empty_mine.deep_deposits[Vector2i.ZERO] = [3,0]
+	check(not empty_mine._mine(Vector2i.ZERO),"Exhausted mine returns no work")
+	empty_mine.tick = 3
+	empty_mine._power_tick(false,false)
+	var charged_mine = Model.new(2)
+	charged_mine.deposits[Vector2i.ZERO] = [0,1]
+	charged_mine.tick = 3
+	charged_mine._power_tick(false,false)
+	check(is_equal_approx(charged_mine.power.used-empty_mine.power.used,0.25),"Exhausted site no longer wastes mining energy")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

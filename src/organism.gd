@@ -1,7 +1,10 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 16
+const VERSION = 17
+const SCARCITY_WAIT = 120
+const RECLAIM_MIN_AGE = 300
+const EMERGENCY_SURVEY_INTERVAL = 30
 const SHARE_INTERVAL = 15
 const SHARE_ENERGY = 0.2
 const SHARE_MIN_TRIALS = 8
@@ -118,6 +121,10 @@ var child_counts = PackedInt32Array()
 var child_supply = PackedFloat64Array()
 var cooling_buffer = PackedFloat64Array()
 var extractor_total: int = 0
+var copper_drought: int = 0
+var emergency_surveys: int = 0
+var reclaimed_leaves: int = 0
+var emergency_survey_id: int = -1
 # Transient cooperative tick state; never serialized mid-tick.
 var step_pending: bool = false
 var step_growth: bool = true
@@ -538,7 +545,7 @@ func _prospect(n: Dictionary, extended: bool = false) -> bool:
 
 # An extractor may survey beyond its normal reach when local copper
 # runs out. All recovered material comes from a finite seeded deposit.
-func _survey_copper(n: Dictionary) -> bool:
+func _survey_copper(n: Dictionary, specialized: bool = true) -> bool:
 	for distance in range(3,SURVEY_RADIUS+1):
 		for dx in range(-distance,distance+1):
 			var dy: int = distance-absi(dx)
@@ -553,11 +560,12 @@ func _survey_copper(n: Dictionary) -> bool:
 					continue
 				_mine(pos)
 				prospect_total += 1
-				extractor_total += 1
+				if specialized:
+					extractor_total += 1
 				return true
 	return false
 
-func _mine(pos: Vector2i, hub: int = -1) -> void:
+func _mine(pos: Vector2i, hub: int = -1) -> bool:
 	var local_store: bool = hub_stock.has(hub) and hub_auto.has(hub) and hub_committed(hub) < HUB_CAPACITY
 	var destination: Array = hub_stock[hub] if local_store else stock
 	# Stable, finite deposits sampled only when a location is reached.
@@ -570,7 +578,7 @@ func _mine(pos: Vector2i, hub: int = -1) -> void:
 		destination[deposit[0]] += 1
 		if local_store:
 			local_mined += 1
-		return
+		return true
 	# A separate seeded deeper vein preserves existing surface deposits and IDs.
 	if not deep_deposits.has(pos):
 		var local = RandomNumberGenerator.new()
@@ -583,6 +591,8 @@ func _mine(pos: Vector2i, hub: int = -1) -> void:
 		destination[deep[0]] += 1
 		if local_store:
 			local_mined += 1
+		return true
+	return false
 
 # Each processing chip learns an action value for cool and hot contexts.
 # Task queues model diagnostic and signal verification demand; this is not
@@ -872,6 +882,7 @@ func _battery_exchange(n: Dictionary, remaining: float) -> Array:
 
 func _power_begin(adaptive: bool, allow_research: bool, allow_prospect: bool) -> void:
 	peer_pending.clear()
+	emergency_survey_id = _emergency_candidate() if allow_prospect else -1
 	power_adaptive = adaptive
 	power_research = allow_research
 	power_prospect = allow_prospect
@@ -1007,10 +1018,9 @@ func _power_advance(limit: int) -> bool:
 			if eligible and completed == 1:
 				_record_trial(n, experimental, work_cost)
 		# Every powered component can access its local deposit in this prototype.
-		if not n.isolated and tick % 3 == 0 and remaining >= 0.25:
+		if not n.isolated and tick % 3 == 0 and remaining >= 0.25 and _mine(n.pos,id if n.kind == "hub" else -1):
 			remaining -= 0.25
 			used += 0.25
-			_mine(n.pos,id if n.kind == "hub" else -1)
 		if power_prospect and not n.isolated and tick % 5 == 0 and remaining >= PROSPECT_ENERGY and (stock[0] <= 8 or stock[1] <= 3 or stock[2] <= 2):
 			var extended: bool = n.kind == "extractor" and remaining >= EXTRACTOR_ENERGY
 			if _prospect(n,extended):
@@ -1020,6 +1030,10 @@ func _power_advance(limit: int) -> bool:
 			elif extended and stock[0] <= REPAIR_COPPER and remaining >= SURVEY_ENERGY and tick % 15 == 0 and _survey_copper(n):
 				remaining -= SURVEY_ENERGY
 				used += SURVEY_ENERGY
+		if id == emergency_survey_id and not n.isolated and n.infection == 0 and stock[0] <= REPAIR_COPPER and remaining >= SURVEY_ENERGY and _survey_copper(n,n.kind == "extractor"):
+			remaining -= SURVEY_ENERGY
+			used += SURVEY_ENERGY
+			emergency_surveys += 1
 		var build_cost: float = 0.0 if n.isolated else _construction_energy(id,remaining)
 		remaining -= build_cost
 		used += build_cost
@@ -1213,10 +1227,44 @@ func step(allow_growth: bool = true, defense: bool = true) -> void:
 	while not advance_step(4096):
 		pass
 
+# A long shortage triggers a single rotating frontier survey, not an
+# unbounded scan of the map. The actual extraction must pay power later.
+func _emergency_candidate() -> int:
+	if copper_drought < SCARCITY_WAIT or stock[0] > REPAIR_COPPER or tick % EMERGENCY_SURVEY_INTERVAL != 0:
+		return -1
+	var start: int = posmod(int(tick/EMERGENCY_SURVEY_INTERVAL),nodes.size())
+	for offset in range(mini(32,nodes.size())):
+		var id: int = (start+offset)%nodes.size()
+		var n: Dictionary = nodes[id]
+		if not n.retired and n.health > 0.0 and n.energy >= SURVEY_ENERGY+0.15 and not n.isolated and n.infection == 0 and free_neighbor(id) != null:
+			return id
+	return -1
+
+# Recover existing material from old, unpowered, clean leaves only.
+# No live load, stored energy, warehouse or active plan is sacrificed.
+func _reclaim_dormant_leaf() -> bool:
+	for id in range(nodes.size()-1,0,-1):
+		var n: Dictionary = nodes[id]
+		if n.retired or n.health <= 0.0 or n.energy >= 0.1 or n.charge > 0.0 or n.infection != 0 or tick-n.born < RECLAIM_MIN_AGE:
+			continue
+		if not n.kind in ["processor","processor_mk2","resistor","capacitor"] or power_regions.has(id):
+			continue
+		var copper: int = int(floor(float(COST[n.kind][1])*0.5*n.health/100.0))
+		if copper <= 0 or not can_dismantle(id):
+			continue
+		if dismantle(id):
+			reclaimed_leaves += 1
+			_log("Scarcity: reclaimed dormant leaf #%d (%d Cu)" % [id,copper])
+			return true
+	return false
+
 func _finish_step(allow_growth: bool) -> void:
 	_finish_construction()
 	_outbreak_finish()
 	if allow_growth:
+		copper_drought = copper_drought+1 if stock[0] <= REPAIR_COPPER else 0
+		if copper_drought >= SCARCITY_WAIT and tick % SCARCITY_WAIT == 0:
+			_reclaim_dormant_leaf()
 		_plan_power()
 	if allow_growth and tick % AUTO_INTERVAL == 0:
 		_auto_logistics()
@@ -1321,7 +1369,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -1341,7 +1389,8 @@ func restore(data: Dictionary) -> bool:
 	var old_planning: bool = old_power or data.get("version") == 13
 	var old_evolution: bool = old_planning or data.get("version") == 14
 	var old_sharing: bool = old_evolution or data.get("version") == 15
-	if (not old_sharing and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_scarcity: bool = old_sharing or data.get("version") == 16
+	if (not old_scarcity and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -1732,6 +1781,18 @@ func restore(data: Dictionary) -> bool:
 		next_sharing = data.sharing_enabled
 		next_peer_sent = data.peer_sent
 		next_peer_learned = data.peer_learned
+	var next_drought: int = 0
+	var next_emergency: int = 0
+	var next_reclaimed: int = 0
+	if not old_scarcity:
+		for field in ["copper_drought","emergency_surveys","reclaimed_leaves"]:
+			if not data.get(field) is int or data[field] < 0:
+				return false
+		if data.copper_drought > data.tick or data.emergency_surveys > next_prospect or data.reclaimed_leaves > incoming.size():
+			return false
+		next_drought = data.copper_drought
+		next_emergency = data.emergency_surveys
+		next_reclaimed = data.reclaimed_leaves
 	seed_value = data.seed
 	rng.seed = seed_value
 	rng.state = data.rng
@@ -1763,6 +1824,10 @@ func restore(data: Dictionary) -> bool:
 	peer_sent = next_peer_sent
 	peer_learned = next_peer_learned
 	peer_pending.clear()
+	copper_drought = next_drought
+	emergency_surveys = next_emergency
+	reclaimed_leaves = next_reclaimed
+	emergency_survey_id = -1
 	returned_total = next_returned
 	returned_parts = next_returned_parts
 	delivered_total = next_delivered
