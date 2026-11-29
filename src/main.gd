@@ -16,6 +16,13 @@ var autosave: float = 0.0
 var selected: int = -1
 var elapsed: float = 0.0
 var dragging: bool = false
+var blueprint_picker: OptionButton
+var inventory_label: Label
+var queue_label: Label
+var craft_button: Button
+var place_button: Button
+var replace_button: Button
+var cancel_button: Button
 
 func _ready() -> void:
 	var fresh = Model.new(int(Time.get_unix_time_from_system()))
@@ -50,6 +57,21 @@ func _ready() -> void:
 	var experiment = HBoxContainer.new()
 	column.add_child(experiment)
 	_button(experiment, "Disable selected", func(): model.damage(selected))
+	var fab_row = HBoxContainer.new()
+	column.add_child(fab_row)
+	blueprint_picker = OptionButton.new()
+	for kind in Model.COST:
+		blueprint_picker.add_item(kind.replace("_"," ").capitalize())
+		blueprint_picker.set_item_metadata(blueprint_picker.item_count-1,kind)
+	fab_row.add_child(blueprint_picker)
+	craft_button = _button(fab_row,"Fabricate",func(): _fabrication_request("fabricate"))
+	place_button = _button(fab_row,"Place nearby",func(): _fabrication_request("place"))
+	replace_button = _button(fab_row,"Replace",func(): _fabrication_request("replace"))
+	inventory_label = Label.new()
+	column.add_child(inventory_label)
+	queue_label = Label.new()
+	column.add_child(queue_label)
+	cancel_button = _button(column,"Cancel first job",func(): model.cancel_job(0))
 	status = Label.new()
 	column.add_child(status)
 	status.text = "Save restored" if loaded else "New organism"
@@ -58,11 +80,17 @@ func _ready() -> void:
 	column.add_child(help)
 	_refresh()
 
-func _button(parent: Control, caption: String, action: Callable) -> void:
+func _button(parent: Control, caption: String, action: Callable) -> Button:
 	var b = Button.new()
 	b.text = caption
 	b.pressed.connect(action)
 	parent.add_child(b)
+	return b
+
+func _fabrication_request(mode: String) -> void:
+	var kind: String = blueprint_picker.get_item_metadata(blueprint_picker.selected)
+	var ok: bool = model.queue_fabrication(kind) if mode == "fabricate" else model.queue_install(kind,selected,mode == "replace")
+	status.text = "Job queued" if ok else "Cannot queue: check resources, blueprint, selection and compatibility"
 
 func _save() -> void:
 	var err: Error = Storage.write(model)
@@ -98,6 +126,20 @@ func _refresh() -> void:
 		model.events[0] if not model.events.is_empty() else "Core awakened"]
 	hud.text += "\nPower %.1f generated | %.1f used | %.1f stored" % [model.power.generated,model.power.used,model.power.stored_after]
 	hud.text += "\nBlueprints: %d | MK II research: %d/%d trials" % [5 if model.blueprint_unlocked("processor_mk2") else 4, model.research.trial_samples, Model.RESEARCH_SAMPLES]
+	for i in range(blueprint_picker.item_count):
+		var kind: String = blueprint_picker.get_item_metadata(i)
+		blueprint_picker.set_item_disabled(i,not model.blueprint_unlocked(kind))
+	var chosen: String = blueprint_picker.get_item_metadata(blueprint_picker.selected)
+	var cost: Array = Model.COST[chosen]
+	inventory_label.text = "Stock: %d %s | Craft Cu %d Si %d Al %d | Install %d Bits" % [model.inventory.get(chosen,0),chosen,cost[1],cost[2],cost[3],cost[0]]
+	queue_label.text = "Construction queue: empty"
+	if not model.jobs.is_empty():
+		var job: Dictionary = model.jobs[0]
+		queue_label.text = "Queue %d/%d | %s %s: %d/%d work" % [model.jobs.size(),Model.MAX_JOBS,job.mode,job.kind,job.done,job.total]
+	craft_button.disabled = not model.blueprint_unlocked(chosen) or model.jobs.size() >= Model.MAX_JOBS
+	place_button.disabled = selected < 0 or model.inventory.get(chosen,0) <= 0
+	replace_button.disabled = selected <= 0 or model.inventory.get(chosen,0) <= 0
+	cancel_button.disabled = model.jobs.is_empty()
 	inspect.text = "Select a component to inspect"
 	if selected >= 0 and selected < model.nodes.size():
 		var n: Dictionary = model.nodes[selected]
@@ -134,6 +176,10 @@ func _draw() -> void:
 	var half: Vector2 = get_viewport_rect().size / camera.zoom / 2.0 + Vector2.ONE*CELL*2
 	var visible_rect = Rect2(camera.position-half,half*2.0)
 	var detail: bool = camera.zoom.x > 0.25
+	for job in model.jobs:
+		if job.mode == "place":
+			var marker: Vector2 = Vector2(job.pos)*CELL
+			draw_rect(Rect2(marker-Vector2(9,9),Vector2(18,18)),Color("#ffcf66"),false,1.5)
 	for n in model.nodes:
 		var p: Vector2 = Vector2(n.pos)*CELL
 		if n.parent >= 0:

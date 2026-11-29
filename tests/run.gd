@@ -160,6 +160,49 @@ func _initialize() -> void:
 			fixed_energy += fixed.power.used
 		print("Baseline seed ",world_seed,": learned work=",adaptive.work_total," energy=",adaptive_energy," fixed work=",fixed.work_total," energy=",fixed_energy)
 		check(adaptive.work_total > 0 and fixed.work_total > 0, "Both benchmark policies do useful work")
+	var factory = Model.new(42)
+	check(not factory.queue_fabrication("processor_mk2"), "Locked design cannot be fabricated")
+	var starting: Array = factory.stock.duplicate()
+	var balance: int = factory.bits
+	check(factory.queue_fabrication("processor"), "Reserve fabrication materials")
+	check(factory.stock[0] == starting[0]-4 and factory.bits == balance, "Materials reserved once, installation Bits separate")
+	check(factory.cancel_job(0) and factory.stock == starting, "Unstarted fabrication refunds materials")
+	check(factory.queue_fabrication("processor"), "Queue fabrication again")
+	for i in range(Model.FABRICATE_TICKS):
+		factory.step(false)
+	check(factory.inventory.get("processor",0) == 1 and factory.jobs.is_empty(), "Energy-paid fabrication yields stock")
+	balance = factory.bits
+	check(factory.queue_install("processor",0), "Reserve adjacent installation")
+	check(factory.bits == balance-18 and factory.inventory["processor"] == 0, "Install reserves part and Bits")
+	var target_pos: Vector2i = factory.jobs[0].pos
+	check(factory._reserved_position(target_pos), "Reserved coordinate cannot be used by growth")
+	check(not factory.queue_install("processor",0), "No duplicate use of reserved component")
+	factory.step(false)
+	var copy = Model.new(0)
+	check(copy.restore(factory.snapshot()), "Queued job restores")
+	check(copy.snapshot() == factory.snapshot(), "Queue snapshot exact")
+	var install_ticks: int = factory.jobs[0].total
+	for i in range(install_ticks):
+		factory.step(false)
+		copy.step(false)
+	check(factory.snapshot() == copy.snapshot(), "Construction continuation deterministic")
+	check(factory.occupied.has(target_pos) and factory.jobs.is_empty(), "Installation completed in reserved position")
+	check(Model._install_duration(Vector2i(10,0)) > Model._install_duration(Vector2i.RIGHT), "Distant installation requires more work")
+	factory.inventory["capacitor"] = 1
+	check(factory.queue_install("capacitor",1), "Remote installation queued")
+	factory.nodes[1].health = 0.0
+	factory.tick = 1
+	factory.step(false)
+	check(factory.jobs[0].done == 0, "Unpowered worker stalls construction")
+	check(factory.cancel_job(0) and factory.inventory["capacitor"] == 1, "Cancelled installation returns uninstalled part")
+	var v3 = migration.snapshot()
+	v3.version = 3
+	v3.erase("inventory")
+	v3.erase("jobs")
+	check(restored.restore(v3) and restored.jobs.is_empty(), "v3 migrates empty inventory and queue")
+	var invalid_job = factory.snapshot()
+	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
+	check(not restored.restore(invalid_job), "Malformed queue rejected")
 	var invalid = worker.snapshot()
 	invalid.nodes[1].policy = []
 	check(not restored.restore(invalid), "Reject malformed policy state")
