@@ -969,6 +969,19 @@ func _initialize() -> void:
 			check(absf(mixed_ledger.generated+mixed_ledger.stored_before-mixed_ledger.used-mixed_ledger.lost-mixed_ledger.unused-mixed_ledger.stored_after)<0.00001,"Regional mixed-strain energy conservation")
 		check(restored.restore(mixed.snapshot()),"Mixed-strain final state validates")
 		print("Mixed regional seed ",study_seed,": adaptive active=",mixed.infected_count()," peak=",mixed.outbreak.peak," recovered=",mixed.outbreak.recovered," intensive=",mixed.intensive_total," control active=",mixed_control.infected_count()," peak=",mixed_control.outbreak.peak," recovered=",mixed_control.outbreak.recovered)
+	# Copper survey accesses only finite deterministic deposits.
+	var survey = Model.new(31)
+	survey._add(Vector2i.RIGHT,0,"extractor")
+	var distant: Vector2i = Vector2i(4,0)
+	for distance in range(3,Model.SURVEY_RADIUS+1):
+		for dx in range(-distance,distance+1):
+			var dy: int = distance-absi(dx)
+			for sign_y in [-1,1] if dy > 0 else [1]:
+				survey.deposits[Vector2i.RIGHT+Vector2i(dx,dy*sign_y)] = [0,0]
+	survey.deposits[distant] = [0,2]
+	var survey_before: int = survey.stock[0]
+	check(survey._survey_copper(survey.nodes[1]) and survey._survey_copper(survey.nodes[1]),"Extended survey collects finite copper")
+	check(not survey._survey_copper(survey.nodes[1]) and survey.stock[0] == survey_before+2,"Survey cannot invent copper after depletion")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

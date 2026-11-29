@@ -31,6 +31,11 @@ jobs:
         run: godot --headless --editor --path . --import --quit
       - name: Simulation tests
         run: godot --headless --path . --script res://tests/run.gd
+      - name: Graphical input and layout tests
+        run: |
+          set -o pipefail
+          XDG_DATA_HOME="$RUNNER_TEMP/evolvium-ui" xvfb-run -a godot --path . --script res://tests/ui.gd 2>&1 | tee "$RUNNER_TEMP/ui.log"
+          if grep -E 'SCRIPT ERROR|Parse Error|ERROR:' "$RUNNER_TEMP/ui.log"; then exit 1; fi
       - name: Export native Linux x86_64
         run: |
           mkdir -p build/linux
@@ -41,6 +46,11 @@ jobs:
           set -o pipefail
           XDG_DATA_HOME="$RUNNER_TEMP/evolvium-smoke" build/linux/Evolvium.x86_64 --headless --quit-after 120 2>&1 | tee "$RUNNER_TEMP/smoke.log"
           if grep -E 'SCRIPT ERROR|Parse Error|ERROR:' "$RUNNER_TEMP/smoke.log"; then exit 1; fi
+      - name: Graphical release smoke test
+        run: |
+          set -o pipefail
+          XDG_DATA_HOME="$RUNNER_TEMP/evolvium-graphic" xvfb-run -a build/linux/Evolvium.x86_64 --quit-after 120 2>&1 | tee "$RUNNER_TEMP/graphic.log"
+          if grep -E 'SCRIPT ERROR|Parse Error|ERROR:' "$RUNNER_TEMP/graphic.log"; then exit 1; fi
       - name: Package native executable
         run: |
           cp README.md build/linux/

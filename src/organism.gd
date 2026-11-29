@@ -36,6 +36,8 @@ const DELIVERY_TICKS_PER_CELL = 12
 const DELIVERY_BASE_TICKS = 20
 const Spatial = preload("res://src/spatial_index.gd")
 const EXTRACTOR_ENERGY = 0.8
+const SURVEY_ENERGY = 1.5
+const SURVEY_RADIUS = 6
 const EXTRACTOR_RANGE = [Vector2i(2,0),Vector2i(-2,0),Vector2i(0,2),Vector2i(0,-2),Vector2i(1,1),Vector2i(1,-1),Vector2i(-1,1),Vector2i(-1,-1)]
 const PROSPECT_ENERGY = 0.45
 const REROUTE_BITS = 6
@@ -534,6 +536,27 @@ func _prospect(n: Dictionary, extended: bool = false) -> bool:
 		extractor_total += 1
 	return true
 
+# An extractor may survey beyond its normal reach when local copper
+# runs out. All recovered material comes from a finite seeded deposit.
+func _survey_copper(n: Dictionary) -> bool:
+	for distance in range(3,SURVEY_RADIUS+1):
+		for dx in range(-distance,distance+1):
+			var dy: int = distance-absi(dx)
+			for sign_y in [-1,1] if dy > 0 else [1]:
+				var pos: Vector2i = n.pos+Vector2i(dx,dy*sign_y)
+				if occupied.has(pos) or _reserved_position(pos):
+					continue
+				var vein: Array = deposits.get(pos,[])
+				if vein.is_empty():
+					vein = _surface_vein(pos)
+				if vein[0] != 0 or vein[1] <= 0:
+					continue
+				_mine(pos)
+				prospect_total += 1
+				extractor_total += 1
+				return true
+	return false
+
 func _mine(pos: Vector2i, hub: int = -1) -> void:
 	var local_store: bool = hub_stock.has(hub) and hub_auto.has(hub) and hub_committed(hub) < HUB_CAPACITY
 	var destination: Array = hub_stock[hub] if local_store else stock
@@ -994,6 +1017,9 @@ func _power_advance(limit: int) -> bool:
 				var prospect_cost: float = EXTRACTOR_ENERGY if extended else PROSPECT_ENERGY
 				remaining -= prospect_cost
 				used += prospect_cost
+			elif extended and stock[0] <= REPAIR_COPPER and remaining >= SURVEY_ENERGY and tick % 15 == 0 and _survey_copper(n):
+				remaining -= SURVEY_ENERGY
+				used += SURVEY_ENERGY
 		var build_cost: float = 0.0 if n.isolated else _construction_energy(id,remaining)
 		remaining -= build_cost
 		used += build_cost

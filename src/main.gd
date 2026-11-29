@@ -3,6 +3,8 @@ extends Node2D
 const Model = preload("res://src/organism.gd")
 const Storage = preload("res://src/storage.gd")
 const CELL = 38.0
+const Choice = preload("res://src/inline_choice.gd")
+const DOCK_WIDTH = 340.0
 const Spatial = preload("res://src/spatial_index.gd")
 const OVERVIEW_ZOOM = 0.12
 var model = Model.new()
@@ -18,7 +20,7 @@ var autosave: float = 0.0
 var selected: int = -1
 var elapsed: float = 0.0
 var dragging: bool = false
-var blueprint_picker: OptionButton
+var blueprint_picker: HBoxContainer
 var inventory_label: Label
 var queue_label: Label
 var craft_button: Button
@@ -38,18 +40,16 @@ var max_mode: bool = false
 var ticks_window: int = 0
 var window_time: float = 0.0
 var measured_tps: float = 0.0
-var performance_picker: OptionButton
-var infection_picker: OptionButton
+var performance_picker: HBoxContainer
+var infection_picker: HBoxContainer
 var mutation_button: Button
 var care_button: Button
 var sharing_button: Button
-var slot_picker: OptionButton
+var slot_picker: HBoxContainer
 var active_slot: int = 0
 var allow_autosave: bool = true
 var history_label: Label
-var history_panel: PanelContainer
 var ui_elapsed: float = 0.0
-var discovery_panel: PanelContainer
 var discovery_label: Label
 var save_requested: bool = false
 var last_tick_ms: float = 0.0
@@ -58,6 +58,17 @@ var render_elapsed: float = 0.0
 var draw_ms: float = 0.0
 var drawn_items: int = 0
 var overview_mode: bool = false
+var dock: PanelContainer
+var tabs: TabContainer
+var header: Label
+var pause_button: Button
+var follow_button: Button
+var dock_button: Button
+var damage_button: Button
+var inject_button: Button
+var details: Label
+var growth_status: Label
+var deferred_actions: Array[Callable] = []
 
 func _ready() -> void:
 	var fresh = Model.new(int(Time.get_unix_time_from_system()))
@@ -70,127 +81,206 @@ func _ready() -> void:
 	camera.make_current()
 	var layer = CanvasLayer.new()
 	add_child(layer)
-	var panel = PanelContainer.new()
-	layer.add_child(panel)
-	panel.position = Vector2(16,16)
-	var column = VBoxContainer.new()
-	panel.add_child(column)
-	var heading = Label.new()
-	heading.text = "E V O L V I U M\nP R O J E C T   L I V I N G   C I R C U I T"
-	heading.add_theme_color_override("font_color", Color("#66f5e0"))
-	column.add_child(heading)
-	hud = Label.new()
-	column.add_child(hud)
-	var bar = HBoxContainer.new()
-	column.add_child(bar)
-	_button(bar, "Pause", func(): paused = not paused)
-	_button(bar, "1x", func(): _set_speed(1.0))
-	_button(bar, "4x", func(): _set_speed(4.0))
-	_button(bar, "16x", func(): _set_speed(16.0))
-	_button(bar, "Max", func(): max_mode = true)
-	_button(bar, "Follow", func(): follow = true)
-	_button(bar, "Save", _save)
-	_button(bar, "History", _toggle_history)
-	_button(bar, "Catalog", _toggle_catalog)
-	var lab_row = HBoxContainer.new()
-	column.add_child(lab_row)
-	slot_picker = OptionButton.new()
-	for name in ["Main","Lab A","Lab B"]:
-		slot_picker.add_item(name)
-	lab_row.add_child(slot_picker)
-	_button(lab_row,"Open slot",_open_slot)
-	_button(lab_row,"Clone to empty lab",_clone_slot)
-	inspect = Label.new()
-	column.add_child(inspect)
-	var experiment = HBoxContainer.new()
-	column.add_child(experiment)
-	_button(experiment, "Disable selected", _damage_selected)
-	recycle_button = _button(experiment,"Dismantle leaf",_dismantle)
-	var infection_row = HBoxContainer.new()
-	column.add_child(infection_row)
-	infection_picker = OptionButton.new()
-	infection_picker.add_item("Parasite",1)
-	infection_picker.add_item("Thermal",2)
-	infection_picker.add_item("Signal disruption",3)
-	infection_row.add_child(infection_picker)
-	_button(infection_row,"Inject simulation virus",_inject)
-	var immune_row = HBoxContainer.new()
-	column.add_child(immune_row)
-	mutation_button = _button(immune_row,"Variation off",_toggle_mutation)
-	care_button = _button(immune_row,"Adaptive care off",_toggle_care)
-	sharing_button = _button(immune_row,"Peer learning off",_toggle_sharing)
-	var controls = HBoxContainer.new()
-	column.add_child(controls)
-	performance_picker = OptionButton.new()
+	var root = Control.new()
+	layer.add_child(root)
+	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.theme = _make_theme()
+	var top = PanelContainer.new()
+	root.add_child(top)
+	top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
+	top.offset_bottom = 56
+	var toolbar = HBoxContainer.new()
+	top.add_child(toolbar)
+	var title_label = Label.new()
+	title_label.text = "EVOLVIUM"
+	title_label.add_theme_color_override("font_color",Color("#75f5df"))
+	title_label.add_theme_font_size_override("font_size",22)
+	toolbar.add_child(title_label)
+	pause_button = _button(toolbar,"Pause",_toggle_pause)
+	for rate in [1,4,16]:
+		_button(toolbar,"%dx" % rate,_set_speed.bind(float(rate)))
+	_button(toolbar,"Max",_set_max)
+	follow_button = _button(toolbar,"Fit circuit",_fit_circuit)
+	_button(toolbar,"−",_zoom_center.bind(1.0/1.2))
+	_button(toolbar,"+",_zoom_center.bind(1.2))
+	header = Label.new()
+	header.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	header.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	header.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	toolbar.add_child(header)
+	_button(toolbar,"Save",_save)
+	dock_button = _button(toolbar,"Hide panel",_toggle_dock)
+	var bottom = PanelContainer.new()
+	root.add_child(bottom)
+	bottom.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+	bottom.offset_top = -38
+	status = Label.new()
+	status.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	bottom.add_child(status)
+	status.text = "Save restored" if loaded else ("New organism" if allow_autosave else "Existing save unreadable; saving disabled to preserve files")
+	dock = PanelContainer.new()
+	root.add_child(dock)
+	dock.set_anchors_and_offsets_preset(Control.PRESET_RIGHT_WIDE)
+	dock.offset_left = -DOCK_WIDTH
+	dock.offset_top = 56
+	dock.offset_bottom = -38
+	tabs = TabContainer.new()
+	dock.add_child(tabs)
+	var overview = _page("Observe")
+	hud = _label(overview)
+	growth_status = _label(overview)
+	growth_status.add_theme_color_override("font_color",Color("#f3c96e"))
+	_section(overview,"VIEW")
+	var overlay_picker = Choice.new()
+	for name in ["Circuit","Heat","Energy","Health","Resources","Infection"]:
+		overlay_picker.add_item(name)
+	overlay_picker.item_selected.connect(func(index): overlay = index; queue_redraw())
+	overview.add_child(overlay_picker)
+	_section(overview,"PERFORMANCE")
+	performance_picker = Choice.new()
 	for name in ["Eco","Balanced","Performance","High"]:
 		performance_picker.add_item(name)
 	performance_picker.select(1)
 	performance_picker.item_selected.connect(func(index): budget = [2000,6000,10000,14000][index])
-	controls.add_child(performance_picker)
-	var overlay_picker = OptionButton.new()
-	for name in ["Circuit","Heat","Energy","Health","Resources","Infection"]:
-		overlay_picker.add_item(name)
-	overlay_picker.item_selected.connect(func(index): overlay = index)
-	controls.add_child(overlay_picker)
-	var fab_row = HBoxContainer.new()
-	column.add_child(fab_row)
-	blueprint_picker = OptionButton.new()
+	overview.add_child(performance_picker)
+	_section(overview,"SELECTED COMPONENT")
+	inspect = _label(overview)
+	damage_button = _button(overview,"Disable component",_damage_selected)
+	recycle_button = _button(overview,"Dismantle leaf",_dismantle)
+	power_plan_button = _button(overview,"Plan regional power",_toggle_power_plan)
+	_label(overview).text = "Click a chip to inspect · Wheel to zoom · Drag with right or middle button to pan"
+	var build = _page("Build")
+	_section(build,"BLUEPRINT")
+	blueprint_picker = Choice.new()
 	for kind in Model.COST:
 		blueprint_picker.add_item(kind.replace("_"," ").capitalize())
 		blueprint_picker.set_item_metadata(blueprint_picker.item_count-1,kind)
-	fab_row.add_child(blueprint_picker)
-	craft_button = _button(fab_row,"Fabricate",func(): _fabrication_request("fabricate"))
-	supply_button = _button(fab_row,"Supply hub",_supply_hub)
-	place_button = _button(fab_row,"Place nearby",func(): _fabrication_request("place"))
-	replace_button = _button(fab_row,"Replace",func(): _fabrication_request("replace"))
-	var logistics_row = HBoxContainer.new()
-	column.add_child(logistics_row)
-	return_raw_button = _button(logistics_row,"Return hub materials",func(): _return_hub(false))
-	return_part_button = _button(logistics_row,"Return selected part",func(): _return_hub(true))
-	auto_button = _button(logistics_row,"Auto stock",_toggle_hub_auto)
-	power_plan_button = _button(column,"Plan regional power",_toggle_power_plan)
-	inventory_label = Label.new()
-	column.add_child(inventory_label)
-	queue_label = Label.new()
-	column.add_child(queue_label)
-	var cancel_row = HBoxContainer.new()
-	column.add_child(cancel_row)
-	cancel_button = _button(cancel_row,"Cancel oldest job",_cancel_job)
-	cancel_worker_button = _button(cancel_row,"Cancel selected worker job",_cancel_worker_job)
-	status = Label.new()
-	column.add_child(status)
-	status.text = "Save restored" if loaded else ("New organism" if allow_autosave else "Existing save unreadable; saving disabled to preserve files")
-	var help = Label.new()
-	help.text = "Wheel: zoom | Right drag: pan | Left click: inspect"
-	column.add_child(help)
-	history_panel = PanelContainer.new()
-	layer.add_child(history_panel)
-	history_panel.position = Vector2(16,16)
-	var timeline = VBoxContainer.new()
-	history_panel.add_child(timeline)
-	history_label = Label.new()
-	timeline.add_child(history_label)
-	_button(timeline,"Close history",_toggle_history)
-	history_panel.hide()
-	discovery_panel = PanelContainer.new()
-	layer.add_child(discovery_panel)
-	discovery_panel.position = Vector2(16,16)
-	var catalog = VBoxContainer.new()
-	discovery_panel.add_child(catalog)
-	discovery_label = Label.new()
-	catalog.add_child(discovery_label)
-	_button(catalog,"Close catalog",_toggle_catalog)
-	discovery_panel.hide()
+	build.add_child(blueprint_picker)
+	blueprint_picker.item_selected.connect(func(_index): ui_elapsed = 1.0)
+	inventory_label = _label(build)
+	craft_button = _button(build,"Fabricate",_fabrication_request.bind("fabricate"))
+	place_button = _button(build,"Place near selection",_fabrication_request.bind("place"))
+	replace_button = _button(build,"Replace selected processor",_fabrication_request.bind("replace"))
+	_section(build,"REGIONAL SUPPLY")
+	supply_button = _button(build,"Supply hub",_supply_hub)
+	return_raw_button = _button(build,"Return hub materials",_return_hub.bind(false))
+	return_part_button = _button(build,"Return selected part",_return_hub.bind(true))
+	auto_button = _button(build,"Auto stock",_toggle_hub_auto)
+	_section(build,"ACTIVE ORDERS")
+	queue_label = _label(build)
+	cancel_button = _button(build,"Cancel oldest job",_cancel_job)
+	cancel_worker_button = _button(build,"Cancel selected worker job",_cancel_worker_job)
+	var lab = _page("Lab")
+	_section(lab,"SAVED ORGANISMS")
+	slot_picker = Choice.new()
+	for name in ["Main","Lab A","Lab B"]:
+		slot_picker.add_item(name)
+	lab.add_child(slot_picker)
+	_button(lab,"Open slot",_open_slot)
+	_button(lab,"Clone to empty laboratory",_clone_slot)
+	_section(lab,"EXPERIMENTS")
+	infection_picker = Choice.new()
+	infection_picker.add_item("Parasite",1)
+	infection_picker.add_item("Thermal",2)
+	infection_picker.add_item("Signal disruption",3)
+	lab.add_child(infection_picker)
+	inject_button = _button(lab,"Inject simulated infection",_inject)
+	mutation_button = _button(lab,"Variation off",_toggle_mutation)
+	care_button = _button(lab,"Adaptive care off",_toggle_care)
+	sharing_button = _button(lab,"Peer learning off",_toggle_sharing)
+	_label(lab).text = "Clone Main before destructive experiments. Select a chip in the circuit first."
+	var data = _page("Data")
+	_section(data,"DIAGNOSTICS")
+	details = _label(data)
+	_section(data,"BLUEPRINT CATALOG")
+	discovery_label = _label(data)
+	_section(data,"HISTORY")
+	history_label = _label(data)
 	_refresh()
 
-func _toggle_catalog() -> void:
-	if not _at_boundary():
-		return
-	discovery_panel.visible = not discovery_panel.visible
-	history_panel.hide()
-	hud.text += "\nHubs %d | Delivered %d | Returned %d materials / %d parts" % [model.hub_stock.size(),model.delivered_total,model.returned_total,model.returned_parts]
-	if discovery_panel.visible:
-		_refresh_catalog()
+func _make_theme() -> Theme:
+	var theme = Theme.new()
+	theme.default_font_size = 15
+	var panel_style = StyleBoxFlat.new()
+	panel_style.bg_color = Color("#101d27")
+	panel_style.border_color = Color("#2a424c")
+	panel_style.set_border_width_all(1)
+	panel_style.content_margin_left = 12
+	panel_style.content_margin_right = 12
+	panel_style.content_margin_top = 6
+	panel_style.content_margin_bottom = 6
+	theme.set_stylebox("panel","PanelContainer",panel_style)
+	theme.set_stylebox("panel","TabContainer",panel_style)
+	for state in ["normal","hover","pressed","disabled","focus"]:
+		var style = StyleBoxFlat.new()
+		style.bg_color = Color("#1c303d") if state == "normal" else (Color("#284b54") if state in ["hover","pressed","focus"] else Color("#15212a"))
+		style.border_color = Color("#65ddc8") if state == "focus" else Color("#34505b")
+		style.set_border_width_all(1)
+		style.set_corner_radius_all(5)
+		style.content_margin_left = 10
+		style.content_margin_right = 10
+		style.content_margin_top = 5
+		style.content_margin_bottom = 5
+		theme.set_stylebox(state,"Button",style)
+	theme.set_color("font_color","Label",Color("#d7e7eb"))
+	theme.set_color("font_color","Button",Color("#d7e7eb"))
+	theme.set_color("font_disabled_color","Button",Color("#78868c"))
+	theme.set_constant("separation","VBoxContainer",8)
+	theme.set_constant("separation","HBoxContainer",5)
+	return theme
+
+func _page(page_name: String) -> VBoxContainer:
+	var scroll = ScrollContainer.new()
+	scroll.name = page_name
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	tabs.add_child(scroll)
+	var column = VBoxContainer.new()
+	column.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(column)
+	return column
+
+func _label(parent: Control) -> Label:
+	var label = Label.new()
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	parent.add_child(label)
+	return label
+
+func _section(parent: Control, title_text: String) -> void:
+	var label: Label = _label(parent)
+	label.text = title_text
+	label.add_theme_color_override("font_color",Color("#75f5df"))
+	label.add_theme_font_size_override("font_size",13)
+
+func _toggle_pause() -> void:
+	paused = not paused
+	_refresh_if_ready()
+
+func _set_max() -> void:
+	max_mode = true
+	paused = false
+	_refresh_if_ready()
+
+func _fit_circuit() -> void:
+	follow = true
+
+func _zoom_center(factor: float) -> void:
+	follow = false
+	camera.zoom = Vector2.ONE * clampf(camera.zoom.x*factor,0.015,5.0)
+	camera.force_update_scroll()
+	if not model.step_pending:
+		queue_redraw()
+
+func _toggle_dock() -> void:
+	dock.visible = not dock.visible
+	dock_button.text = "Hide panel" if dock.visible else "Show panel"
+
+func _refresh_if_ready() -> void:
+	if not model.step_pending and is_instance_valid(sharing_button):
+		_refresh()
+
 
 func _refresh_catalog() -> void:
 	var lines: PackedStringArray = ["COMPONENT BLUEPRINTS"]
@@ -210,14 +300,6 @@ func _refresh_catalog() -> void:
 		lines.append("MK II trial progress: %d/%d" % [model.research.trial_samples,Model.RESEARCH_SAMPLES])
 	discovery_label.text = "\n".join(lines)
 
-func _toggle_history() -> void:
-	if not _at_boundary():
-		return
-	history_panel.visible = not history_panel.visible
-	discovery_panel.hide()
-	if history_panel.visible:
-		_refresh_history()
-
 func _refresh_history() -> void:
 	var lines: PackedStringArray = ["ORGANISM HISTORY  |  Seed %d" % model.seed_value,"Tick      Nodes      Bits      Work      Infected"]
 	for i in range(maxi(0,model.history.size()-12),model.history.size()):
@@ -231,9 +313,20 @@ func _refresh_history() -> void:
 func _button(parent: Control, caption: String, action: Callable) -> Button:
 	var b = Button.new()
 	b.text = caption
-	b.pressed.connect(action)
+	b.custom_minimum_size.y = 36
+	b.pressed.connect(func(): _run_action(action))
 	parent.add_child(b)
 	return b
+
+func _run_action(action: Callable) -> void:
+	# Queue model-changing clicks rather than dropping them during a slice.
+	if model.step_pending:
+		if deferred_actions.size() < 8:
+			deferred_actions.append(action)
+			status.text = "Action queued for tick boundary"
+		return
+	action.call()
+	_refresh_if_ready()
 
 func _at_boundary() -> bool:
 	if model.step_pending:
@@ -243,7 +336,11 @@ func _at_boundary() -> bool:
 
 func _damage_selected() -> void:
 	if _at_boundary():
+		if selected <= 0 or selected >= model.nodes.size() or model.nodes[selected].health <= 0.0:
+			status.text = "Select a living non-core component"
+			return
 		model.damage(selected)
+		status.text = "Disabled component #%d" % selected
 
 func _cancel_job() -> void:
 	if _at_boundary():
@@ -321,6 +418,7 @@ func _inject() -> void:
 func _set_speed(value: float) -> void:
 	max_mode = false
 	speed = value
+	paused = false
 
 func _dismantle() -> void:
 	if not _at_boundary():
@@ -370,6 +468,7 @@ func _open_slot() -> void:
 		return
 	var slot: int = slot_picker.selected
 	if slot == active_slot:
+		status.text = "This slot is already open"
 		return
 	var loaded_model = Model.new(0)
 	if not Storage.load_into(loaded_model,Storage.slot_path(slot)):
@@ -421,7 +520,7 @@ func _process(delta: float) -> void:
 			accumulator = maxf(0.0,accumulator-0.2)
 			count += 1
 			ticks_window += 1
-			if resumed or save_requested or (autosave >= 30.0 and allow_autosave):
+			if resumed or not deferred_actions.is_empty() or save_requested or (autosave >= 30.0 and allow_autosave):
 				break
 	window_time += delta
 	if window_time >= 1.0:
@@ -429,14 +528,18 @@ func _process(delta: float) -> void:
 		window_time = 0.0
 		ticks_window = 0
 	if follow:
-		camera.position = camera.position.lerp(Vector2.ZERO, minf(delta*4.0,1.0))
 		var view: Vector2 = get_viewport_rect().size
-		var target: float = clampf(minf(view.x,view.y)*0.40/(maxf(3.0,model.radius+1.0)*CELL),0.015,2.2)
+		var dock_width: float = DOCK_WIDTH if dock.visible else 0.0
+		var target: float = clampf(minf(view.x-dock_width,view.y-94.0)*0.44/(maxf(3.0,model.radius+1.0)*CELL),0.015,2.2)
 		camera.zoom = camera.zoom.lerp(Vector2.ONE*target,minf(delta*2.0,1.0))
+		camera.position = camera.position.lerp(Vector2(dock_width/2.0,9.0)/camera.zoom,minf(delta*4.0,1.0))
 	autosave += delta
 	ui_elapsed += delta
 	render_elapsed += delta
 	if not model.step_pending:
+		while not deferred_actions.is_empty():
+			var action: Callable = deferred_actions.pop_front()
+			action.call()
 		if (autosave >= 30.0 or save_requested) and allow_autosave:
 			autosave = 0.0
 			_save()
@@ -449,28 +552,17 @@ func _process(delta: float) -> void:
 			queue_redraw()
 
 func _refresh() -> void:
-	hud.text = "Tick %d  |  Components %d  |  Bits %d\nCu %d  Si %d  Al %d  |  Work %d  |  Repairs %d\n%s  %.0fx  |  %s" % [
-		model.tick,model.occupied.size(),model.bits,model.stock[0],model.stock[1],model.stock[2],
-		model.work_total,model.repairs,"Paused" if paused else "Running",speed,
-		model.events[0] if not model.events.is_empty() else "Core awakened"]
-	hud.text += "\nFe %d C %d Co %d Ni %d | %.1f ticks/s%s" % [model.stock[3],model.stock[4],model.stock[5],model.stock[6],measured_tps," MAX" if max_mode else ""]
-	hud.text += "\nLast tick CPU %.2f ms | Draw CPU %.2f ms" % [last_tick_ms,draw_ms]
-	hud.text += "\nRendered %d %s" % [drawn_items,"density tiles (zoom in for chips)" if overview_mode else "components"]
-	hud.text += "\nPower %.1f generated | %.1f used | %.1f stored" % [model.power.generated,model.power.used,model.power.stored_after]
-	hud.text += "\nSlot: %s | Blueprints: %d | MK II: %d/%d trials" % [slot_picker.get_item_text(active_slot),Model.COST.size() if model.blueprint_unlocked("processor_mk2") else Model.COST.size()-1, model.research.trial_samples, Model.RESEARCH_SAMPLES]
-	hud.text += "\nProspected %d (extractor %d) | Failover %d" % [model.prospect_total,model.extractor_total,model.reroutes]
-	hud.text += "\nAuto orders %d | Locally mined %d" % [model.auto_orders,model.local_mined]
-	hud.text += "\nPower plans %d | Modules built %d" % [model.power_regions.size(),model.power_builds]
-	if discovery_panel.visible:
+	header.text = "%s  ·  %d chips  ·  %d Bits  ·  %.1f t/s" % ["Paused" if paused else ("MAX" if max_mode else "%.0fx" % speed),model.occupied.size(),model.bits,measured_tps]
+	pause_button.text = "Resume" if paused else "Pause"
+	hud.text = "Tick %d · %d components\nBits %d · Work %d\nCu %d   Si %d   Al %d\nFe %d   C %d   Co %d   Ni %d\nPower %.1f generated / %.1f used\nStored %.1f · Infected %d" % [model.tick,model.occupied.size(),model.bits,model.work_total,model.stock[0],model.stock[1],model.stock[2],model.stock[3],model.stock[4],model.stock[5],model.stock[6],model.power.generated,model.power.used,model.power.stored_after,model.infected_count()]
+	growth_status.text = "Growth constrained: copper reserve exhausted. Surveying finite deposits." if model.stock[0] <= Model.REPAIR_COPPER else "Growth active · Copper available"
+	details.text = "Tick CPU %.2f ms · Draw CPU %.2f ms\nRendered %d · Repairs %d\nProspected %d · Reroutes %d\nHubs %d · Auto orders %d\nPower plans %d · Built %d\nDetected %d · Recovered %d\nVariants %d · Extra care %d\nPeer lessons %d/%d" % [last_tick_ms,draw_ms,drawn_items,model.repairs,model.prospect_total,model.reroutes,model.hub_stock.size(),model.auto_orders,model.power_regions.size(),model.power_builds,model.outbreak.detected,model.outbreak.recovered,model.mutation_total,model.intensive_total,model.peer_learned,model.peer_sent]
+	if tabs.current_tab == 3:
 		_refresh_catalog()
-	if history_panel.visible:
 		_refresh_history()
-	hud.text += "\nInfected %d | Detected %d | Recovered %d | Last peak %d" % [model.infected_count(),model.outbreak.detected,model.outbreak.recovered,model.outbreak.last_peak]
-	hud.text += "\nVariations %d | Extra treatment units %d" % [model.mutation_total,model.intensive_total]
 	mutation_button.text = "Variation on" if model.mutation_enabled else "Variation off"
 	care_button.text = "Adaptive care on" if model.adaptive_care else "Adaptive care off"
 	sharing_button.text = "Peer learning on" if model.sharing_enabled else "Peer learning off"
-	hud.text += "\nPeer lessons %d/%d delivered" % [model.peer_learned,model.peer_sent]
 	for i in range(blueprint_picker.item_count):
 		var kind: String = blueprint_picker.get_item_metadata(i)
 		blueprint_picker.set_item_disabled(i,not model.blueprint_unlocked(kind))
@@ -515,6 +607,8 @@ func _refresh() -> void:
 	power_plan_button.text = "Stop regional power plan" if model.power_regions.has(selected) else "Plan regional power"
 	power_plan_button.disabled = selected < 0 or selected >= model.nodes.size() or model.nodes[selected].retired
 	recycle_button.disabled = not model.can_dismantle(selected)
+	damage_button.disabled = selected <= 0 or selected >= model.nodes.size() or model.nodes[selected].health <= 0.0
+	inject_button.disabled = selected < 0 or selected >= model.nodes.size() or model.nodes[selected].health <= 0.0 or model.nodes[selected].infection != 0
 	inspect.text = "Select a component to inspect"
 	if selected >= 0 and selected < model.nodes.size():
 		var n: Dictionary = model.nodes[selected]
@@ -556,24 +650,29 @@ func _refresh() -> void:
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
-		if event.button_index == MOUSE_BUTTON_RIGHT:
+		if event.button_index in [MOUSE_BUTTON_RIGHT,MOUSE_BUTTON_MIDDLE]:
 			dragging = event.pressed
 			if dragging:
 				follow = false
 		elif event.pressed and event.button_index in [MOUSE_BUTTON_WHEEL_UP,MOUSE_BUTTON_WHEEL_DOWN]:
 			follow = false
-			var before: Vector2 = get_global_mouse_position()
+			var before: Vector2 = get_canvas_transform().affine_inverse()*event.position
 			var factor: float = 1.2 if event.button_index == MOUSE_BUTTON_WHEEL_UP else 1.0/1.2
 			camera.zoom = Vector2.ONE * clampf(camera.zoom.x*factor,0.015,5.0)
 			camera.force_update_scroll()
-			camera.position += before-get_global_mouse_position()
+			camera.position += before-get_canvas_transform().affine_inverse()*event.position
+			camera.force_update_scroll()
 		elif event.pressed and event.button_index == MOUSE_BUTTON_LEFT and not model.step_pending:
-			var p: Vector2i = Vector2i((get_global_mouse_position()/CELL).round())
+			var p: Vector2i = Vector2i(((get_canvas_transform().affine_inverse()*event.position)/CELL).round())
 			selected = model.occupied.get(p,-1)
+			_refresh_if_ready()
 	elif event is InputEventMouseMotion and dragging:
-		camera.position -= event.relative/camera.zoom
+		if not Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT) and not Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE):
+			dragging = false
+		else:
+			camera.position -= event.relative/camera.zoom
 	elif event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_SPACE:
-		paused = not paused
+		_toggle_pause()
 
 func _draw() -> void:
 	if camera == null or model.step_pending:
@@ -612,7 +711,8 @@ func _draw() -> void:
 			var q: Vector2 = Vector2(model.nodes[n.parent].pos)*CELL
 			if visible_rect.has_point(p) or visible_rect.has_point(q):
 				var color = Color("#167b83") if n.energy > 0.5 else Color("#263741")
-				draw_line(q,p,color,2.0,true)
+				draw_line(q,p,color.darkened(0.5),4.0,true)
+				draw_line(q,p,color,1.8,true)
 				if detail and n.energy > 0.5:
 					draw_circle(q.lerp(p,fmod(elapsed*0.7+float(n.id)*0.17,1.0)),2.1,Color("#86ffeb"))
 		if not visible_rect.has_point(p):
@@ -648,7 +748,7 @@ func _draw() -> void:
 					color = Color("#5ce5aa")
 		if n.health <= 0.0 and overlay != 3:
 			color = Color("#8c3c42")
-		var size: float = 25.0 if n.kind == "core" else 13.0
+		var size: float = 30.0 if n.kind == "core" else 19.0
 		var rect = Rect2(p-Vector2.ONE*size/2.0,Vector2.ONE*size)
 		if detail:
 			draw_rect(rect,color.darkened(0.70))
@@ -656,7 +756,13 @@ func _draw() -> void:
 		else:
 			draw_rect(rect,color)
 		if detail:
-			draw_rect(rect.grow(-3.0),color.darkened(0.35))
+			draw_rect(rect.grow(-3.0),color.darkened(0.50))
+			if camera.zoom.x >= 0.6:
+				for pin in [-1,0,1]:
+					var off: float = float(pin)*size/4.0
+					draw_line(p+Vector2(-size/2.0-3,off),p+Vector2(-size/2.0,off),color,1.5)
+					draw_line(p+Vector2(size/2.0,off),p+Vector2(size/2.0+3,off),color,1.5)
+				draw_circle(p+Vector2(size/4.0,-size/4.0),1.7,color.lightened(0.3) if n.energy > 0.5 else Color("#354652"))
 		if selected == n.id:
 			draw_rect(rect.grow(4.0),Color("#ffcf66"),false,2.0)
 

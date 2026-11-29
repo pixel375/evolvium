@@ -46,3 +46,6 @@ Select a component and Plan regional power to enable a bounded observation-based
 Variation on enables inherited randomized abstract recovery workloads. Adaptive care on lets components use prior measured recovery experience to spend spare energy on additional treatment work. Both are optional; existing variants persist when variation is disabled. Inspect a component for its phenotype, treatment progress and recovery estimates. All effects exist solely within the simulated circuit.
 
 Peer learning on permits compatible directly linked processors to pay energy for discounted experience priors. Recipients still need their own observations; the inspector shows accepted priors and actual local trial counts. Switching it off stops new lessons without erasing experience.
+
+## Desktop controls
+Top toolbar for simulation speed, fit, zoom, save and panel visibility. The right dock has scrollable Observe, Build, Lab and Data tabs; arrows cycle inline choices without popup windows. Wheel over circuit zooms; wheel over dock scrolls; right/middle drag pans. Actions during an in-flight tick queue until the next completed boundary.
