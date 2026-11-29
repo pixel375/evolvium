@@ -1,7 +1,9 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 19
+const VERSION = 20
+const SIGNAL_MIN_POWER = 0.15
+const SIGNAL_SCORE_SAMPLES = 8
 const GROWTH_CANDIDATES = 12
 const GROWTH_MIN_LINK = 0.35
 const DIAGNOSTIC_SCAN_INTERVAL = 9
@@ -139,6 +141,10 @@ var service_total: int = 0
 var diagnostic_surveys: int = 0
 var growth_decision: String = "Observing frontier"
 var growth_outgoing = PackedFloat64Array()
+# Transient addressed packets: at most two per processor per tick.
+var signal_pending: Array[Vector2i] = []
+var signals_ok: int = 0
+var signals_failed: int = 0
 var emergency_survey_id: int = -1
 # Transient cooperative tick state; never serialized mid-tick.
 var step_pending: bool = false
@@ -162,7 +168,7 @@ func _add(pos: Vector2i, parent: int, kind: String) -> void:
 		"heat": 20.0, "energy": 0.0, "born": tick, "work": 0, "charge": 0.0,
 		"tasks": [0, 0], "completed": [0, 0], "policy": [0.0,0.0,0.0,0.0,0.0,0.0],
 		"trials": [0,0,0,0,0,0], "action": 1, "retired": false,
-		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0,0], "security_active": false, "phenotype":0, "care_ticks":0, "care_memory":[0.0,0.0,0.0], "peer_mask":0})
+		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0,0], "security_active": false, "phenotype":0, "care_ticks":0, "care_memory":[0.0,0.0,0.0], "peer_mask":0, "signal_ok":0, "signal_failed":0, "signal_last_target":-1, "signal_last_tick":-1})
 	# Inherit estimates, never the parent’s observation counts or completed work.
 	if parent >= 0 and is_processor(kind) and is_processor(nodes[parent].kind):
 		for i in range(6):
@@ -694,13 +700,50 @@ func _deliver_experience() -> void:
 		peer_learned += 1
 	peer_pending.clear()
 
-func _queue_tasks(n: Dictionary, live_children: int) -> void:
-	# Periodic diagnostics and local signal checking are distinct, bounded jobs.
+# A signal is addressed to a real neighboring component on an active
+# parent-child link. Rotate direction priority without consuming RNG.
+func _signal_target(n: Dictionary) -> int:
+	var start: int = posmod(tick+n.id,4)
+	for offset in range(4):
+		var id: int = occupied.get(n.pos+DIRECTIONS[(start+offset)%4],-1)
+		if id < 0:
+			continue
+		var peer: Dictionary = nodes[id]
+		if peer.health > 0.0 and not peer.retired and (peer.parent == n.id or n.parent == id):
+			return id
+	return -1
+
+func _queue_tasks(n: Dictionary, _live_children: int) -> void:
 	if (tick + int(n.id)) % 3 == 0:
 		n.tasks[0] = mini(TASK_CAP, n.tasks[0] + 1)
-	# A severed/dead upstream link is not recurring signal-check demand.
-	if live_children > 0 or (n.parent >= 0 and nodes[n.parent].health > 0.0):
+	if _signal_target(n) >= 0:
 		n.tasks[1] = mini(TASK_CAP, n.tasks[1] + 1)
+
+# The originating task pays the normal processing energy. Delivery
+# occurs after all nodes have executed, so earlier IDs cannot receive
+# privileged results. The modeled receiver acknowledgement is passive.
+func _resolve_signal(packet: Vector2i) -> void:
+	var sender: Dictionary = nodes[packet.x]
+	var accepted: bool = false
+	if packet.y >= 0:
+		var target: Dictionary = nodes[packet.y]
+		accepted = sender.health > 0.0 and not sender.retired and not sender.isolated and sender.energy >= SIGNAL_MIN_POWER and target.health > 0.0 and not target.retired and not target.isolated and target.energy >= SIGNAL_MIN_POWER and (target.parent == sender.id or sender.parent == target.id)
+	if accepted:
+		sender.signal_ok += 1
+		sender.signal_last_target = packet.y
+		sender.signal_last_tick = tick
+		signals_ok += 1
+	else:
+		sender.signal_failed += 1
+		signals_failed += 1
+
+func signal_recent(from_id: int, to_id: int) -> bool:
+	var n: Dictionary = nodes[from_id]
+	return n.signal_last_target == to_id and n.signal_last_tick >= 0 and tick-n.signal_last_tick <= 2
+
+func signal_reliability(n: Dictionary) -> float:
+	var attempts: int = n.signal_ok+n.signal_failed
+	return float(n.signal_ok)/float(attempts) if attempts > 0 else 0.0
 
 # Treasury target bounds new issuance, never confiscates existing
 # balances. Completed jobs remain useful work even without a Bit reward.
@@ -733,6 +776,8 @@ func _complete_tasks(n: Dictionary, capacity: int) -> int:
 		n.completed[kind] += 1
 		if kind == 0:
 			_diagnostic_survey(n)
+		elif power_phase == 2:
+			signal_pending.append(Vector2i(n.id,_signal_target(n)))
 		done += 1
 	n.work += done
 	work_total += done
@@ -935,6 +980,7 @@ func _service(n: Dictionary, remaining: float) -> float:
 
 func _power_begin(adaptive: bool, allow_research: bool, allow_prospect: bool) -> void:
 	peer_pending.clear()
+	signal_pending.clear()
 	emergency_survey_id = _emergency_candidate() if allow_prospect else -1
 	power_adaptive = adaptive
 	power_research = allow_research
@@ -956,6 +1002,15 @@ func _power_begin(adaptive: bool, allow_research: bool, allow_prospect: bool) ->
 func _power_advance(limit: int) -> bool:
 	if power_phase == 0:
 		return true
+	if power_phase == 3:
+		var packet_stop: int = mini(signal_pending.size(),power_cursor+maxi(1,limit))
+		for i in range(power_cursor,packet_stop):
+			_resolve_signal(signal_pending[i])
+		power_cursor = packet_stop
+		if power_cursor < signal_pending.size():
+			return false
+		signal_pending.clear()
+		return _finish_power_pass()
 	var stop: int = mini(nodes.size(),power_cursor+maxi(1,limit))
 	if power_phase == 1:
 		for i in range(power_cursor,stop):
@@ -1131,12 +1186,19 @@ func _power_advance(limit: int) -> bool:
 		power.stored_after += n.charge
 	power_cursor = stop
 	if power_cursor >= nodes.size():
-		if not peer_pending.is_empty():
-			_deliver_experience()
-		power_phase = 0
-		power_cursor = 0
-		return true
+		if not signal_pending.is_empty():
+			power_phase = 3
+			power_cursor = 0
+			return false
+		return _finish_power_pass()
 	return false
+
+func _finish_power_pass() -> bool:
+	if not peer_pending.is_empty():
+		_deliver_experience()
+	power_phase = 0
+	power_cursor = 0
+	return true
 
 # Headless tests and tools retain the synchronous entry point.
 func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prospect: bool = false) -> void:
@@ -1405,6 +1467,8 @@ func _growth_candidate(parent: Dictionary, pos: Vector2i) -> Dictionary:
 		if not _can_build(kind):
 			continue
 		var score: float = minf(supply,6.0)*0.6 + parent.health/100.0
+		if parent.signal_ok+parent.signal_failed >= SIGNAL_SCORE_SAMPLES:
+			score -= 1.5*(1.0-signal_reliability(parent))
 		score += 2.0 if copper_site and stock[0] <= COPPER_PRESSURE else 0.0
 		score += 1.25 if kind == "extractor" and stock[0] <= COPPER_PRESSURE else 0.0
 		score += 1.0 if kind == "cooler" or kind == "generator" else 0.0
@@ -1506,7 +1570,8 @@ func restore(data: Dictionary) -> bool:
 	var old_scarcity: bool = old_sharing or data.get("version") == 16
 	var old_economy: bool = old_scarcity or data.get("version") == 17
 	var old_frontier: bool = old_economy or data.get("version") == 18
-	if (not old_frontier and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_signals: bool = old_frontier or data.get("version") == 19
+	if (not old_signals and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -1543,6 +1608,8 @@ func restore(data: Dictionary) -> bool:
 			return false
 	var index: Dictionary = {}
 	var bound: float = 0.0
+	var next_signals_ok: int = 0
+	var next_signals_failed: int = 0
 	for i in range(incoming.size()):
 		var n = incoming[i]
 		if not n is Dictionary or n.get("id") != i or not n.get("pos") is Vector2i:
@@ -1591,6 +1658,23 @@ func restore(data: Dictionary) -> bool:
 					return false
 		if n.completed[0] + n.completed[1] != n.work or not n.get("action") is int or n.action < 0 or n.action > 2:
 			return false
+		if old_signals:
+			n.signal_ok = 0
+			n.signal_failed = 0
+			n.signal_last_target = -1
+			n.signal_last_tick = -1
+		for field in ["signal_ok","signal_failed","signal_last_target","signal_last_tick"]:
+			if not n.get(field) is int:
+				return false
+		if n.signal_ok < 0 or n.signal_failed < 0 or n.signal_ok+n.signal_failed > n.completed[1]:
+			return false
+		if n.signal_ok == 0:
+			if n.signal_last_target != -1 or n.signal_last_tick != -1:
+				return false
+		elif n.signal_last_target < 0 or n.signal_last_target >= incoming.size() or n.signal_last_target == i or n.signal_last_tick < 0 or n.signal_last_tick > data.tick:
+			return false
+		next_signals_ok += n.signal_ok
+		next_signals_failed += n.signal_failed
 		if old_immune:
 			n.infection = 0
 			n.infection_age = 0
@@ -1965,6 +2049,9 @@ func restore(data: Dictionary) -> bool:
 	diagnostic_surveys = next_diagnostic_surveys
 	growth_decision = next_growth_decision
 	growth_outgoing.clear()
+	signal_pending.clear()
+	signals_ok = next_signals_ok
+	signals_failed = next_signals_failed
 	emergency_survey_id = -1
 	returned_total = next_returned
 	returned_parts = next_returned_parts

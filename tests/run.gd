@@ -1102,6 +1102,45 @@ func _initialize() -> void:
 	v18.erase("diagnostic_surveys")
 	v18.erase("growth_decision")
 	check(restored.restore(v18) and restored.diagnostic_surveys == 0 and restored.deposits == mapping.deposits,"v18 migration preserves existing deposits")
+	# Addressed checks acknowledge actual powered, live, non-quarantined
+	# neighbors after the full power pass; no synthetic success on a cut.
+	var comms = Model.new(551)
+	comms._add(Vector2i.RIGHT,0,"processor")
+	comms.tick = 1
+	comms._power_tick(false,false)
+	check(comms.signals_ok > 0 and comms.signals_failed == 0,"Powered linked components acknowledge addressed checks")
+	check(comms.nodes[0].signal_last_target == 1 and comms.signal_recent(0,1),"Actual acknowledgement identifies recipient")
+	var comms_copy = Model.new(0)
+	check(comms_copy.restore(comms.snapshot()) and comms_copy.signals_ok == comms.signals_ok,"Communication counters reconstructed from saved node records")
+	comms.inject_infection(1,1)
+	comms.nodes[1].isolated = true
+	var failed_before: int = comms.signals_failed
+	comms.tick += 1
+	comms._power_tick(false,false)
+	check(comms.signals_failed > failed_before,"Quarantined recipient cannot acknowledge")
+	comms.damage(1)
+	check(comms._signal_target(comms.nodes[0]) == -1,"No new signal demand on failed neighbor")
+	var comms_bad = comms.snapshot()
+	comms_bad.nodes[0].signal_ok = comms_bad.nodes[0].completed[1]+1
+	check(not restored.restore(comms_bad),"Reject impossible communication history")
+	var v19 = comms.snapshot()
+	v19.version = 19
+	for n in v19.nodes:
+		for field in ["signal_ok","signal_failed","signal_last_target","signal_last_tick"]:
+			n.erase(field)
+	check(restored.restore(v19) and restored.signals_ok == 0 and restored.work_total == comms.work_total,"v19 migration does not fabricate historical acknowledgements")
+	var comms_sync = Model.new(811)
+	comms_sync._add(Vector2i.RIGHT,0,"processor")
+	comms_sync._add(Vector2i(2,0),1,"collector")
+	var comms_sliced = Model.new(0)
+	check(comms_sliced.restore(comms_sync.snapshot()),"Communication slice fixture")
+	for i in range(60):
+		comms_sync.step(false)
+		comms_sliced.begin_step(false)
+		while not comms_sliced.advance_step(1):
+			pass
+	check(comms_sliced.snapshot() == comms_sync.snapshot() and comms_sliced.signals_ok == comms_sync.signals_ok,"Addressed signal delivery preserves exact sliced replay")
+	print("Signal benchmark: acknowledged=",comms_sync.signals_ok," failed=",comms_sync.signals_failed)
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

@@ -603,6 +603,7 @@ func _refresh() -> void:
 	growth_status.text += "\nFrontier: %s\nMapped sites %d" % [model.growth_decision,model.diagnostic_surveys]
 	details.text = "Tick CPU %.2f ms · Draw CPU %.2f ms\nRendered %d · Repairs %d\nProspected %d · Reroutes %d\nHubs %d · Auto orders %d\nPower plans %d · Built %d\nDetected %d · Recovered %d\nVariants %d · Extra care %d\nPeer lessons %d/%d" % [last_tick_ms,draw_ms,drawn_items,model.repairs,model.prospect_total,model.reroutes,model.hub_stock.size(),model.auto_orders,model.power_regions.size(),model.power_builds,model.outbreak.detected,model.outbreak.recovered,model.mutation_total,model.intensive_total,model.peer_learned,model.peer_sent]
 	details.text += "\nUnissued work rewards %d · Preventive services %d" % [model.withheld_bits,model.service_total]
+	details.text += "\nSignal checks: %d acknowledged / %d failed" % [model.signals_ok,model.signals_failed]
 	if tabs.current_tab == 3:
 		_refresh_catalog()
 		_refresh_history()
@@ -693,6 +694,7 @@ func _refresh() -> void:
 			inspect.text += "\nPeer priors: %d/6 | Local trials: %d" % [lessons,model._stock_count(n.trials)]
 			inspect.text += "\nTasks: %d diagnostic / %d signal pending | %s" % [n.tasks[0],n.tasks[1],Model.ACTION_NAMES[n.action]]
 			inspect.text += "\nCompleted: %d diagnostic / %d signal" % [n.completed[0],n.completed[1]]
+			inspect.text += "\nLink checks: %d acknowledged / %d failed" % [n.signal_ok,n.signal_failed]
 
 func _select_cell(pos: Vector2i) -> void:
 	selected = model.occupied.get(pos,-1)
@@ -769,8 +771,12 @@ func _draw() -> void:
 				var color = Color("#167b83") if n.energy > 0.5 else Color("#263741")
 				draw_line(q,p,color.darkened(0.5),4.0,true)
 				draw_line(q,p,color,1.8,true)
-				if detail and n.energy > 0.5:
-					draw_circle(q.lerp(p,fmod(elapsed*0.7+float(n.id)*0.17,1.0)),2.1,Color("#86ffeb"))
+				if detail and n.health > 0.0 and model.nodes[n.parent].health > 0.0:
+					var phase: float = fmod(elapsed*0.7+float(n.id)*0.17,1.0)
+					if model.signal_recent(n.parent,n.id):
+						draw_circle(q.lerp(p,phase),2.1,Color("#86ffeb"))
+					if model.signal_recent(n.id,n.parent):
+						draw_circle(p.lerp(q,phase),2.1,Color("#a5b4ff"))
 		if not visible_rect.has_point(p):
 			continue
 		drawn_items += 1

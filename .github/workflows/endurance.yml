@@ -16,9 +16,13 @@ jobs:
   endurance:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        ticks: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('[{0}]', inputs.ticks) || (contains(github.event.head_commit.message, '[endurance100k]') && '[10000,100000]' || '[10000]')) }}
     env:
       GODOT_VERSION: 4.4.1
-      TICKS: ${{ inputs.ticks || '10000' }}
+      TICKS: ${{ matrix.ticks }}
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned Godot
@@ -35,5 +39,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: endurance-log
+          name: endurance-log-${{ matrix.ticks }}
           path: endurance.log
