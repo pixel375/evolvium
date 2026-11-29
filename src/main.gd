@@ -25,6 +25,8 @@ var craft_button: Button
 var supply_button: Button
 var return_raw_button: Button
 var return_part_button: Button
+var auto_button: Button
+var cancel_worker_button: Button
 var place_button: Button
 var replace_button: Button
 var cancel_button: Button
@@ -136,11 +138,15 @@ func _ready() -> void:
 	column.add_child(logistics_row)
 	return_raw_button = _button(logistics_row,"Return hub materials",func(): _return_hub(false))
 	return_part_button = _button(logistics_row,"Return selected part",func(): _return_hub(true))
+	auto_button = _button(logistics_row,"Auto stock",_toggle_hub_auto)
 	inventory_label = Label.new()
 	column.add_child(inventory_label)
 	queue_label = Label.new()
 	column.add_child(queue_label)
-	cancel_button = _button(column,"Cancel first job",_cancel_job)
+	var cancel_row = HBoxContainer.new()
+	column.add_child(cancel_row)
+	cancel_button = _button(cancel_row,"Cancel oldest job",_cancel_job)
+	cancel_worker_button = _button(cancel_row,"Cancel selected worker job",_cancel_worker_job)
 	status = Label.new()
 	column.add_child(status)
 	status.text = "Save restored" if loaded else ("New organism" if allow_autosave else "Existing save unreadable; saving disabled to preserve files")
@@ -232,6 +238,23 @@ func _damage_selected() -> void:
 func _cancel_job() -> void:
 	if _at_boundary():
 		model.cancel_job(0)
+
+func _cancel_worker_job() -> void:
+	if _at_boundary():
+		var index: int = model.first_worker_job(selected)
+		if index >= 0:
+			model.cancel_job(index)
+			status.text = "Selected worker job cancelled"
+
+func _toggle_hub_auto() -> void:
+	if not _at_boundary():
+		return
+	var kind: String = blueprint_picker.get_item_metadata(blueprint_picker.selected)
+	var enable: bool = not model.hub_auto.has(selected)
+	if model.set_hub_auto(selected,kind if enable else ""):
+		status.text = "Auto stock: %s (target 2)" % kind if enable else "Auto stock disabled; existing jobs retained"
+	else:
+		status.text = "Select a working hub and unlocked blueprint"
 
 func _return_hub(part: bool) -> void:
 	if not _at_boundary():
@@ -402,6 +425,7 @@ func _refresh() -> void:
 	hud.text += "\nPower %.1f generated | %.1f used | %.1f stored" % [model.power.generated,model.power.used,model.power.stored_after]
 	hud.text += "\nSlot: %s | Blueprints: %d | MK II: %d/%d trials" % [slot_picker.get_item_text(active_slot),Model.COST.size() if model.blueprint_unlocked("processor_mk2") else Model.COST.size()-1, model.research.trial_samples, Model.RESEARCH_SAMPLES]
 	hud.text += "\nProspected %d (extractor %d) | Failover %d" % [model.prospect_total,model.extractor_total,model.reroutes]
+	hud.text += "\nAuto orders %d | Locally mined %d" % [model.auto_orders,model.local_mined]
 	if discovery_panel.visible:
 		_refresh_catalog()
 	if history_panel.visible:
@@ -417,12 +441,26 @@ func _refresh() -> void:
 		if cost[i+1] > 0:
 			ingredients.append("%s %d" % [Model.SYMBOLS[i],cost[i+1]])
 	inventory_label.text = "Parts: %d total / %d core | %d Bits\nCraft: %s" % [model.total_parts(chosen),model.inventory.get(chosen,0),cost[0],"  ".join(ingredients)]
-	queue_label.text = "Construction queue: empty"
+	queue_label.text = "Queue %d/%d | %d worker lanes" % [model.jobs.size(),Model.MAX_JOBS,model.active_workers()]
 	if not model.jobs.is_empty():
-		var job: Dictionary = model.jobs[0]
-		queue_label.text = "Queue %d/%d | #%d %s %s: %d/%d" % [model.jobs.size(),Model.MAX_JOBS,job.worker,job.mode,job.kind,job.done,job.total]
-		if job.mode in ["place","replace"]:
-			queue_label.text += " from #%d" % job.source
+		var shown: int = 0
+		for i in range(model.jobs.size()):
+			var job: Dictionary = model.jobs[i]
+			if model.first_worker_job(job.worker) != i:
+				continue
+			if shown >= 3:
+				break
+			queue_label.text += "\n#%d %s %s: %d/%d" % [job.worker,job.mode,job.kind,job.done,job.total]
+			if job.mode in ["place","replace"]:
+				queue_label.text += " from #%d" % job.source
+			shown += 1
+		var hidden: int = model.active_workers()-shown
+		if hidden > 0:
+			queue_label.text += "\n+%d other lanes" % hidden
+		var selected_job: int = model.first_worker_job(selected)
+		if selected_job >= 0:
+			var job: Dictionary = model.jobs[selected_job]
+			queue_label.text += "\nSelected #%d: %s %d/%d" % [selected,job.mode,job.done,job.total]
 	craft_button.text = "Fabricate here" if model.hub_stock.has(selected) else "Fabricate at core"
 	craft_button.disabled = not model.blueprint_unlocked(chosen) or model.jobs.size() >= Model.MAX_JOBS
 	supply_button.disabled = not model._live_hub(selected) or not model.blueprint_unlocked(chosen) or model.jobs.size() >= Model.MAX_JOBS
@@ -431,6 +469,9 @@ func _refresh() -> void:
 	place_button.disabled = selected < 0 or model.total_parts(chosen) <= 0
 	replace_button.disabled = selected <= 0 or model.total_parts(chosen) <= 0
 	cancel_button.disabled = model.jobs.is_empty()
+	cancel_worker_button.disabled = model.first_worker_job(selected) < 0
+	auto_button.text = "Stop auto stock" if model.hub_auto.has(selected) else "Auto stock selected"
+	auto_button.disabled = not model.hub_stock.has(selected) or (not model.hub_auto.has(selected) and (not model._live_hub(selected) or not model.blueprint_unlocked(chosen)))
 	recycle_button.disabled = not model.can_dismantle(selected)
 	inspect.text = "Select a component to inspect"
 	if selected >= 0 and selected < model.nodes.size():
@@ -444,6 +485,7 @@ func _refresh() -> void:
 				local.append("%s:%d" % [Model.SYMBOLS[i],model.hub_stock[n.id][i]])
 			inspect.text += "\nHub %d/%d committed | %s" % [model.hub_committed(n.id),Model.HUB_CAPACITY," ".join(local)]
 			inspect.text += "\nParts %d/%d committed | %s: %d" % [model.hub_parts_committed(n.id),Model.HUB_PART_CAPACITY,chosen,model.hub_parts[n.id].get(chosen,0)]
+			inspect.text += "\nAuto stock: %s" % model.hub_auto.get(n.id,"off")
 		if n.kind == "security":
 			inspect.text += "\nSecurity monitoring: %s" % ("active" if n.security_active else "inactive")
 		if n.isolated:

@@ -1,7 +1,10 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 11
+const VERSION = 12
+const AUTO_STOCK_TARGET = 2
+const AUTO_INTERVAL = 20
+const AUTO_COPPER_BUFFER = 8
 const HUB_PART_CAPACITY = 16
 const HUB_CAPACITY = 64
 const DELIVERY_TICKS_PER_CELL = 12
@@ -63,6 +66,9 @@ var hub_stock: Dictionary = {}
 var hub_parts: Dictionary = {}
 var returned_total: int = 0
 var returned_parts: int = 0
+var hub_auto: Dictionary = {}
+var auto_orders: int = 0
+var local_mined: int = 0
 var delivered_total: int = 0
 var jobs: Array = []
 var outbreak: Dictionary = OUTBREAK_START.duplicate()
@@ -343,11 +349,28 @@ func cancel_job(index: int) -> bool:
 	_log("Cancelled %s: %s" % [job.mode,job.kind])
 	return true
 
+# FIFO per worker, rather than one global head. A blocked worker cannot
+# starve unrelated workers. Jobs remain in insertion order for persistence.
+func first_worker_job(id: int) -> int:
+	for i in range(jobs.size()):
+		if jobs[i].worker == id:
+			return i
+	return -1
+
+func active_workers() -> int:
+	var active: Dictionary = {}
+	for job in jobs:
+		active[job.worker] = true
+	return active.size()
+
 func _construction_energy(id: int, remaining: float) -> float:
 	if jobs.is_empty() or remaining < BUILD_ENERGY:
 		return 0.0
-	var job: Dictionary = jobs[0]
-	if job.worker != id or job.done >= job.total:
+	var index: int = first_worker_job(id)
+	if index < 0:
+		return 0.0
+	var job: Dictionary = jobs[index]
+	if job.done >= job.total:
 		return 0.0
 	if job.mode in ["place","replace"] and job.source > 0 and (not _live_hub(job.source) or nodes[job.source].isolated):
 		return 0.0
@@ -355,9 +378,19 @@ func _construction_energy(id: int, remaining: float) -> float:
 	return BUILD_ENERGY
 
 func _finish_construction() -> void:
-	if jobs.is_empty() or jobs[0].done < jobs[0].total:
-		return
-	var job: Dictionary = jobs.pop_front()
+	# Remove completed jobs in stable order before committing outputs.
+	var ready: Array = []
+	var waiting: Array = []
+	for job in jobs:
+		if job.done >= job.total:
+			ready.append(job)
+		else:
+			waiting.append(job)
+	jobs = waiting
+	for job in ready:
+		_complete_construction(job)
+
+func _complete_construction(job: Dictionary) -> void:
 	if job.mode == "supply":
 		var cost: Array = COST[job.kind]
 		var destination: Array = hub_stock[job.worker]
@@ -395,6 +428,42 @@ func _finish_construction() -> void:
 		n.action = 1
 	_log("Completed %s: %s" % [job.mode,job.kind])
 
+# Explicit per-hub opt-in. Never spend central emergency copper, and
+# reserve two global queue slots for manual orders. At most one auto
+# order per interval, with rotating hub preference for fairness.
+func set_hub_auto(id: int, kind: String) -> bool:
+	if not hub_stock.has(id):
+		return false
+	if kind.is_empty():
+		hub_auto.erase(id)
+		return true
+	if not blueprint_unlocked(kind) or not _live_hub(id):
+		return false
+	hub_auto[id] = kind
+	return true
+
+func _auto_logistics() -> void:
+	if hub_auto.is_empty() or jobs.size() >= MAX_JOBS-2:
+		return
+	var ids: Array = hub_auto.keys()
+	ids.sort()
+	var start: int = int(tick/AUTO_INTERVAL)%ids.size()
+	for offset in range(ids.size()):
+		var id: int = ids[(start+offset)%ids.size()]
+		if not _live_hub(id) or nodes[id].isolated or nodes[id].energy < BUILD_ENERGY or first_worker_job(id) >= 0:
+			continue
+		var kind: String = hub_auto[id]
+		if hub_parts[id].get(kind,0) >= AUTO_STOCK_TARGET or hub_parts_committed(id) >= HUB_PART_CAPACITY:
+			continue
+		if queue_fabrication(kind,id):
+			auto_orders += 1
+			return
+		# Replenish one full recipe, only when a complete recipe is missing
+		# and extra central copper remains beyond the ordinary reserve.
+		if stock[0] >= COST[kind][1]+REPAIR_COPPER+AUTO_COPPER_BUFFER and queue_supply(kind,id):
+			auto_orders += 1
+			return
+
 func _surface_vein(pos: Vector2i) -> Array:
 	var local = RandomNumberGenerator.new()
 	local.seed = hash([seed_value, pos.x, pos.y])
@@ -427,7 +496,9 @@ func _prospect(n: Dictionary, extended: bool = false) -> bool:
 		extractor_total += 1
 	return true
 
-func _mine(pos: Vector2i) -> void:
+func _mine(pos: Vector2i, hub: int = -1) -> void:
+	var local_store: bool = hub_stock.has(hub) and hub_auto.has(hub) and hub_committed(hub) < HUB_CAPACITY
+	var destination: Array = hub_stock[hub] if local_store else stock
 	# Stable, finite deposits sampled only when a location is reached.
 	if not deposits.has(pos):
 		deposits[pos] = _surface_vein(pos)
@@ -435,7 +506,9 @@ func _mine(pos: Vector2i) -> void:
 	var deposit: Array = deposits[pos]
 	if deposit[1] > 0:
 		deposit[1] -= 1
-		stock[deposit[0]] += 1
+		destination[deposit[0]] += 1
+		if local_store:
+			local_mined += 1
 		return
 	# A separate seeded deeper vein preserves existing surface deposits and IDs.
 	if not deep_deposits.has(pos):
@@ -446,7 +519,9 @@ func _mine(pos: Vector2i) -> void:
 	var deep: Array = deep_deposits[pos]
 	if deep[1] > 0:
 		deep[1] -= 1
-		stock[deep[0]] += 1
+		destination[deep[0]] += 1
+		if local_store:
+			local_mined += 1
 
 # Each processing chip learns an action value for cool and hot contexts.
 # Task queues model diagnostic and signal verification demand; this is not
@@ -758,7 +833,7 @@ func _power_advance(limit: int) -> bool:
 		if not n.isolated and tick % 3 == 0 and remaining >= 0.25:
 			remaining -= 0.25
 			used += 0.25
-			_mine(n.pos)
+			_mine(n.pos,id if n.kind == "hub" else -1)
 		if power_prospect and not n.isolated and tick % 5 == 0 and remaining >= PROSPECT_ENERGY and (stock[0] <= 8 or stock[1] <= 3 or stock[2] <= 2):
 			var extended: bool = n.kind == "extractor" and remaining >= EXTRACTOR_ENERGY
 			if _prospect(n,extended):
@@ -872,6 +947,8 @@ func step(allow_growth: bool = true, defense: bool = true) -> void:
 func _finish_step(allow_growth: bool) -> void:
 	_finish_construction()
 	_outbreak_finish()
+	if allow_growth and tick % AUTO_INTERVAL == 0:
+		_auto_logistics()
 	if allow_growth and tick % 12 == 0:
 		for n in nodes:
 			if try_reroute(n.id):
@@ -952,6 +1029,7 @@ func dismantle(id: int) -> bool:
 	n.tasks = [0,0]
 	hub_stock.erase(id)
 	hub_parts.erase(id)
+	hub_auto.erase(id)
 	occupied.erase(n.pos)
 	spatial.erase(n.pos)
 	radius = 0.0
@@ -971,7 +1049,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -986,7 +1064,8 @@ func restore(data: Dictionary) -> bool:
 	var old_extractor: bool = old_history or data.get("version") == 8
 	var old_hubs: bool = old_extractor or data.get("version") == 9
 	var old_parts: bool = old_hubs or data.get("version") == 10
-	if (not old_parts and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_auto: bool = old_parts or data.get("version") == 11
+	if (not old_auto and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -1169,6 +1248,22 @@ func restore(data: Dictionary) -> bool:
 			if _part_count(local) > HUB_PART_CAPACITY:
 				return false
 			next_parts[id] = local.duplicate()
+	var next_auto: Dictionary = {}
+	var next_orders: int = 0
+	var next_local_mined: int = 0
+	if not old_auto:
+		if not data.get("hub_auto") is Dictionary:
+			return false
+		for field in ["auto_orders","local_mined"]:
+			if not data.get(field) is int or data[field] < 0:
+				return false
+		next_orders = data.auto_orders
+		next_local_mined = data.local_mined
+		for id in data.hub_auto:
+			var kind = data.hub_auto[id]
+			if not next_hubs.has(id) or not COST.has(kind) or (kind == "processor_mk2" and next_research.discovered_tick < 0):
+				return false
+			next_auto[id] = kind
 	var next_inventory: Dictionary = {}
 	var next_jobs: Array = []
 	if not old_inventory:
@@ -1183,6 +1278,7 @@ func restore(data: Dictionary) -> bool:
 		var reserved: Dictionary = {}
 		var replacements: Dictionary = {}
 		var validated_jobs: Array = data.jobs.duplicate(true)
+		var seen_workers: Dictionary = {}
 		for job in validated_jobs:
 			if not job is Dictionary or not COST.has(job.get("kind")) or (job.kind == "processor_mk2" and next_research.discovered_tick < 0):
 				return false
@@ -1193,6 +1289,9 @@ func restore(data: Dictionary) -> bool:
 					return false
 			if job.worker < 0 or job.worker >= incoming.size() or incoming[job.worker].retired or job.done < 0 or job.done >= job.total:
 				return false
+			if seen_workers.has(job.worker) and job.done != 0:
+				return false
+			seen_workers[job.worker] = true
 			if old_parts:
 				if job.mode in ["return","return_part"]:
 					return false
@@ -1303,6 +1402,9 @@ func restore(data: Dictionary) -> bool:
 	inventory = next_inventory
 	hub_stock = next_hubs
 	hub_parts = next_parts
+	hub_auto = next_auto
+	auto_orders = next_orders
+	local_mined = next_local_mined
 	returned_total = next_returned
 	returned_parts = next_returned_parts
 	delivered_total = next_delivered

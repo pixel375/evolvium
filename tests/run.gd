@@ -640,6 +640,74 @@ func _initialize() -> void:
 	for i in range(Model.FABRICATE_TICKS):
 		restored.step(false)
 	check(restored.inventory.get("processor",0) == 1,"Migrated pending fabrication completes to original inventory")
+	# Independent workers process at most one job per tick. A damaged
+	# worker must not stop another region's orders.
+	var parallel = Model.new(45)
+	parallel._add(Vector2i.RIGHT,0,"hub")
+	parallel._add(Vector2i.LEFT,0,"hub")
+	for id in [1,2]:
+		parallel.hub_stock[id] = [8,6,2,0,0,0,0]
+	check(parallel.queue_fabrication("processor",1),"First regional job")
+	check(parallel.queue_fabrication("processor",1),"Second job on same worker")
+	check(parallel.queue_fabrication("processor",2),"Other regional job")
+	parallel.step(false)
+	check(parallel.jobs[0].done == 1 and parallel.jobs[1].done == 0 and parallel.jobs[2].done == 1,"Independent workers advance in parallel, same worker FIFO")
+	check(parallel.active_workers() == 2,"Two worker lanes")
+	var parallel_copy = Model.new(0)
+	check(parallel_copy.restore(parallel.snapshot()),"Concurrent progress restore")
+	for i in range(99):
+		parallel.step(false)
+		parallel_copy.step(false)
+		var ledger_parallel: Dictionary = parallel.power
+		check(absf(ledger_parallel.generated+ledger_parallel.stored_before-ledger_parallel.used-ledger_parallel.lost-ledger_parallel.unused-ledger_parallel.stored_after)<0.00001,"Concurrent manufacturing energy conserved")
+	check(parallel.snapshot() == parallel_copy.snapshot(),"Concurrent replay exact")
+	check(parallel.jobs.size() == 1 and parallel.jobs[0].done == 0 and parallel.hub_parts[1]["processor"] == 1 and parallel.hub_parts[2]["processor"] == 1,"Both independent jobs finish at same tick")
+	var stalled = Model.new(46)
+	stalled._add(Vector2i.RIGHT,0,"hub")
+	stalled._add(Vector2i.LEFT,0,"hub")
+	for id in [1,2]:
+		stalled.hub_stock[id] = [4,3,1,0,0,0,0]
+		stalled.queue_fabrication("processor",id)
+	stalled.damage(1)
+	stalled.step(false)
+	check(stalled.jobs[0].done == 0 and stalled.jobs[1].done == 1,"Failed hub cannot block independent worker")
+	var malformed_parallel = stalled.snapshot()
+	malformed_parallel.jobs[1].worker = 1
+	malformed_parallel.jobs[1].source = 1
+	malformed_parallel.jobs[1].pos = Vector2i.RIGHT
+	check(not restored.restore(malformed_parallel),"Reject progressed second job in same lane")
+	# Opt-in logistics uses real paid queue operations, with bounded targets.
+	var auto = Model.new(49)
+	auto._add(Vector2i.RIGHT,0,"hub")
+	auto.nodes[1].energy = 2.0
+	check(auto.set_hub_auto(1,"processor"),"Enable hub restocking")
+	auto._auto_logistics()
+	check(auto.jobs.size() == 1 and auto.jobs[0].mode == "supply" and auto.auto_orders == 1,"Empty automated hub requests supply")
+	auto._auto_logistics()
+	check(auto.jobs.size() == 1,"No duplicate automatic order while worker busy")
+	check(auto.cancel_job(0),"Cancel automatic supply")
+	auto.hub_stock[1] = [4,3,1,0,0,0,0]
+	auto._auto_logistics()
+	check(auto.jobs.size() == 1 and auto.jobs[0].mode == "fabricate" and auto.auto_orders == 2,"Automation prefers local manufacturing")
+	check(auto.cancel_job(0),"Cancel automatic fabrication")
+	auto.hub_parts[1]["processor"] = Model.AUTO_STOCK_TARGET
+	auto._auto_logistics()
+	check(auto.jobs.is_empty(),"Restock stops at target")
+	auto.deposits[Vector2i.RIGHT] = [0,2]
+	var central_copper: int = auto.stock[0]
+	var hub_copper: int = auto.hub_stock[1][0]
+	auto._mine(Vector2i.RIGHT,1)
+	check(auto.stock[0] == central_copper and auto.hub_stock[1][0] == hub_copper+1 and auto.local_mined == 1,"Opted-in hub mines into local store")
+	check(restored.restore(auto.snapshot()) and restored.hub_auto == auto.hub_auto and restored.local_mined == 1,"Automation and local mining persist")
+	auto.set_hub_auto(1,"")
+	auto._mine(Vector2i.RIGHT,1)
+	check(auto.stock[0] == central_copper+1,"Disabled hub mining returns to central store")
+	var v11 = regional.snapshot()
+	v11.version = 11
+	for field in ["hub_auto","auto_orders","local_mined"]:
+		v11.erase(field)
+	check(restored.restore(v11) and restored.hub_auto.is_empty() and restored.auto_orders == 0,"v11 preserves inventory with automation off")
+	print("Parallel fabrication benchmark: two 100-unit jobs completed in 100 ticks; second same-worker job waiting")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")
