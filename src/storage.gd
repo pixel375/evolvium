@@ -48,3 +48,21 @@ static func _load_one(model, path: String) -> bool:
 
 static func load_into(model, path: String = SAVE_PATH) -> bool:
 	return _load_one(model,path) or _load_one(model,path + ".bak")
+
+# Fixed names prevent arbitrary paths from UI input. Main retains legacy path.
+static func slot_path(slot: int) -> String:
+	match slot:
+		0: return SAVE_PATH
+		1: return "user://laboratory-a.save"
+		2: return "user://laboratory-b.save"
+	return ""
+
+static func slot_exists(path: String) -> bool:
+	return FileAccess.file_exists(path) or FileAccess.file_exists(path+".bak") or FileAccess.file_exists(path+".tmp") or FileAccess.file_exists(path+".bak.tmp")
+
+static func clone_new(model, destination: String) -> Error:
+	if destination.is_empty():
+		return ERR_INVALID_PARAMETER
+	if slot_exists(destination):
+		return ERR_ALREADY_EXISTS
+	return write(model,destination)

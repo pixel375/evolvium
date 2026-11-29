@@ -1,8 +1,9 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 6
-const INFECTION_NAMES = ["Clean","Parasite","Thermal"]
+const VERSION = 7
+const INFECTION_NAMES = ["Clean","Parasite","Thermal","Signal disruption"]
+const SECURITY_ENERGY = 0.4
 const IMMUNE_ENERGY = 0.6
 const TREATMENT_TICKS = 8
 const OUTBREAK_START = {"started":-1,"last_duration":0,"peak":0,"last_peak":0,"cases":0,"detected":0,"recovered":0,"outbreaks":0}
@@ -19,7 +20,7 @@ const ACTION_COST = [0.0, 0.7, 1.6]
 const ACTION_CAPACITY = [0, 1, 2]
 const ACTION_NAMES = ["idle", "efficient", "burst"]
 const DIRECTIONS = [Vector2i(1,0), Vector2i(0,1), Vector2i(-1,0), Vector2i(0,-1)]
-const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0], "collector": [24, 3, 2, 3], "processor_mk2": [28, 5, 4, 2], "cooler": [20, 2, 1, 1, 1, 2, 1, 1]}
+const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0], "collector": [24, 3, 2, 3], "processor_mk2": [28, 5, 4, 2], "cooler": [20, 2, 1, 1, 1, 2, 1, 1], "security": [24, 3, 3, 1, 0, 1, 1, 0]}
 const REPAIR_BITS = 12
 const REPAIR_COPPER = 2
 const CORE_POWER = 18.0
@@ -59,7 +60,7 @@ func _add(pos: Vector2i, parent: int, kind: String) -> void:
 		"heat": 20.0, "energy": 0.0, "born": tick, "work": 0, "charge": 0.0,
 		"tasks": [0, 0], "completed": [0, 0], "policy": [0.0,0.0,0.0,0.0,0.0,0.0],
 		"trials": [0,0,0,0,0,0], "action": 1, "retired": false,
-		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0]})
+		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0,0], "security_active": false})
 	# Inherit estimates, never the parent’s observation counts or completed work.
 	if parent >= 0 and is_processor(kind) and is_processor(nodes[parent].kind):
 		for i in range(6):
@@ -203,6 +204,8 @@ func _finish_construction() -> void:
 		for i in range(old_cost.size()-1):
 			stock[i] += int(floor(float(old_cost[i+1]) * 0.5 * n.health / 100.0))
 		_clear_infection(n,false)
+		n.immunity = [0,0,0]
+		n.security_active = false
 		n.kind = job.kind
 		n.health = 100.0
 		n.heat = 20.0
@@ -331,6 +334,7 @@ func _infect(id: int, strain: int) -> bool:
 		outbreak.peak = 0
 		outbreak.outbreaks += 1
 	n.infection = strain
+	n.security_active = false
 	n.infection_age = 0
 	n.isolated = false
 	n.treatment = 0
@@ -355,9 +359,18 @@ func _clear_infection(n: Dictionary, recovered: bool) -> void:
 	n.isolated = false
 	n.treatment = 0
 
+func security_coverage() -> Dictionary:
+	var coverage: Dictionary = {}
+	for n in nodes:
+		if n.kind == "security" and n.security_active and not n.retired and n.health > 0.0 and n.infection == 0:
+			coverage[n.id] = true
+			coverage[n.parent] = true
+	return coverage
+
 func _infection_tick(defense: bool = true) -> void:
 	if outbreak.started < 0:
 		return
+	var coverage: Dictionary = security_coverage() if defense else {}
 	for n in nodes:
 		if n.infection == 0:
 			continue
@@ -366,7 +379,7 @@ func _infection_tick(defense: bool = true) -> void:
 			continue
 		n.infection_age += 1
 		# Previously recovered strains are recognized sooner on that component.
-		var delay: int = maxi(2,7-2*int(n.immunity[n.infection-1]))
+		var delay: int = maxi(2,7-2*int(n.immunity[n.infection-1])-(2 if coverage.has(n.id) else 0))
 		if defense and not n.isolated and n.infection_age >= delay:
 			n.isolated = true
 			outbreak.detected += 1
@@ -393,6 +406,8 @@ func _infection_tick(defense: bool = true) -> void:
 			if pending.has(target.id):
 				continue
 			var chance: float = 0.50 / (1.0 + float(target.immunity[source.infection-1]))
+			if coverage.has(target.id):
+				chance *= 0.5
 			if rng.randf() < chance:
 				pending[target.id] = source.infection
 		for id in pending:
@@ -427,6 +442,7 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 	for n in nodes:
 		power.stored_before += n.charge
 	for n in nodes:
+		n.security_active = false
 		if n.retired:
 			continue
 		var id: int = n.id
@@ -456,7 +472,7 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 		var loss: float = 0.0
 		var infection_heat: float = 0.0
 		if n.infection > 0:
-			var drain: float = minf(remaining,0.85 if n.infection == 1 else 0.35)
+			var drain: float = minf(remaining,[0.0,0.85,0.35,0.2][n.infection])
 			remaining -= drain
 			used += drain
 			if n.infection == 2:
@@ -467,6 +483,10 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 				n.treatment += 1
 				if n.treatment >= TREATMENT_TICKS:
 					_clear_infection(n,true)
+		if n.kind == "security" and n.infection == 0 and remaining >= SECURITY_ENERGY:
+			remaining -= SECURITY_ENERGY
+			used += SECURITY_ENERGY
+			n.security_active = true
 		# Cooling effect is applied to the parent on the following tick,
 		# only when the cooler had enough incoming energy to pay its cost.
 		if n.kind == "cooler" and remaining >= 0.5:
@@ -489,7 +509,7 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 		var eligible: bool = false
 		if processing and not n.isolated:
 			_queue_tasks(n, children[id].size())
-			action = _choose_action(n, remaining, adaptive)
+			action = 0 if n.infection == 3 and tick % 2 == 0 else _choose_action(n, remaining, adaptive)
 			n.action = action
 			work_cost = _action_cost(n, action)
 			eligible = allow_research and n.kind == "processor" and action == 1 and context == 0 and research.discovered_tick < 0
@@ -532,6 +552,8 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 		if n.heat > 48.0:
 			n.health = maxf(0.0, n.health - (n.heat - 48.0) * 0.08)
 			if n.health == 0.0:
+				_clear_infection(n,false)
+				n.security_active = false
 				_log("Component #%d failed" % id)
 		power.stored_after += n.charge
 
@@ -562,7 +584,9 @@ func step(allow_growth: bool = true, defense: bool = true) -> void:
 		if occupied.has(pos) or _reserved_position(pos):
 			continue
 		var kind: String = "processor"
-		if parent.heat > 42.0:
+		if outbreak.started >= 0 and parent.infection == 0 and _can_build("security") and rng.randf() < 0.25:
+			kind = "security"
+		elif parent.heat > 42.0:
 			kind = "cooler" if _can_build("cooler") else "resistor"
 		elif parent.energy < 3.0 or rng.randf() < 0.22:
 			kind = "collector"
@@ -601,6 +625,7 @@ func dismantle(id: int) -> bool:
 		stock[i] += int(floor(float(recipe[i+1])*0.5*n.health/100.0))
 	var discarded: float = n.charge
 	_clear_infection(n,false)
+	n.security_active = false
 	n.retired = true
 	n.health = 0.0
 	n.energy = 0.0
@@ -615,6 +640,8 @@ func dismantle(id: int) -> bool:
 
 func damage(id: int) -> void:
 	if id > 0 and id < nodes.size() and not nodes[id].retired and nodes[id].health > 0.0:
+		_clear_infection(nodes[id],false)
+		nodes[id].security_active = false
 		nodes[id].health = 0.0
 		nodes[id].energy = 0.0
 		_log("Experiment: disabled #%d" % id)
@@ -630,7 +657,8 @@ func restore(data: Dictionary) -> bool:
 	var old_inventory: bool = old_schema or data.get("version") == 3
 	var old_resources: bool = old_inventory or data.get("version") == 4
 	var old_immune: bool = old_resources or data.get("version") == 5
-	if (not old_immune and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_security: bool = old_immune or data.get("version") == 6
+	if (not old_security and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -719,12 +747,19 @@ func restore(data: Dictionary) -> bool:
 			n.isolated = false
 			n.treatment = 0
 			n.immunity = [0,0]
+		if old_security:
+			if not n.get("immunity") is Array or n.immunity.size() != 2:
+				return false
+			n.immunity.append(0)
+			n.security_active = false
+		if not n.get("security_active") is bool or (n.security_active and (n.kind != "security" or n.retired or n.health <= 0.0 or n.infection != 0)):
+			return false
 		for key in ["infection","infection_age","treatment"]:
 			if not n.get(key) is int or n[key] < 0:
 				return false
 		if n.infection >= INFECTION_NAMES.size() or n.treatment >= TREATMENT_TICKS or not n.get("isolated") is bool:
 			return false
-		if not n.get("immunity") is Array or n.immunity.size() != 2:
+		if not n.get("immunity") is Array or n.immunity.size() != INFECTION_NAMES.size()-1:
 			return false
 		for level in n.immunity:
 			if not level is int or level < 0 or level > 3:

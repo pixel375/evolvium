@@ -306,8 +306,36 @@ func _initialize() -> void:
 		for field in ["infection","infection_age","isolated","treatment","immunity"]:
 			n.erase(field)
 	check(restored.restore(old_v5) and restored.infected_count() == 0, "v5 migrates clean immune state")
+	var v6 = epidemic.snapshot()
+	v6.version = 6
+	for n in v6.nodes:
+		n.immunity = n.immunity.slice(0,2)
+		n.erase("security_active")
+	check(restored.restore(v6) and restored.nodes[1].immunity[0] == epidemic.nodes[1].immunity[0] and restored.nodes[1].immunity[2] == 0,"v6 retains existing immunity and adds new strain slot")
+	var disrupted = Model.new(4)
+	var signal_control = Model.new(4)
+	disrupted.inject_infection(0,3)
+	disrupted.tick = 2
+	signal_control.tick = 2
+	disrupted.nodes[0].tasks = [1,1]
+	signal_control.nodes[0].tasks = [1,1]
+	disrupted._power_tick(false,false)
+	signal_control._power_tick(false,false)
+	check(disrupted.work_total < signal_control.work_total,"Signal strain interrupts simulated work")
+	var guard = Model.new(32)
+	guard._add(Vector2i.RIGHT,0,"security")
+	guard.step(false)
+	check(guard.nodes[1].security_active and guard.security_coverage().has(0),"Powered security protects parent")
+	var ledger_guard: Dictionary = guard.power
+	check(absf(ledger_guard.generated+ledger_guard.stored_before-ledger_guard.used-ledger_guard.lost-ledger_guard.unused-ledger_guard.stored_after)<0.00001,"Security energy conserved")
+	guard.inject_infection(0,1)
+	guard.nodes[0].infection_age = 4
+	guard._infection_tick()
+	check(guard.nodes[0].isolated,"Security accelerates recognition")
+	guard.damage(1)
+	check(not guard.security_coverage().has(0),"Failed security provides no protection")
 	var invalid_infection = epidemic.snapshot()
-	invalid_infection.nodes[1].immunity = [9,0]
+	invalid_infection.nodes[1].immunity = [9,0,0]
 	check(not restored.restore(invalid_infection), "Malformed immune memory rejected")
 	# Controlled comparison: same topology, no growth, defense on/off.
 	for world_seed in [11,29,71]:
@@ -335,6 +363,34 @@ func _initialize() -> void:
 	check(Storage._load_one(restored,backup_path+".bak") and restored.snapshot() == expected_backup, "Corrupt primary never overwrites good backup")
 	for suffix in ["",".bak",".tmp",".bak.tmp"]:
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(backup_path+suffix))
+	var lab_path: String = "user://test-laboratory-clone.save"
+	for suffix in ["",".bak",".tmp",".bak.tmp"]:
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(lab_path+suffix))
+	var original = Model.new(87)
+	original.step(false)
+	var original_state: Dictionary = original.snapshot()
+	check(Storage.clone_new(original,lab_path) == OK,"Clone saved to unused slot")
+	check(Storage.clone_new(original,lab_path) == ERR_ALREADY_EXISTS,"Existing lab cannot be overwritten")
+	var lab = Model.new(0)
+	check(Storage.load_into(lab,lab_path) and lab.snapshot() == original_state,"Clone exact initial state")
+	lab.inject_infection(0,3)
+	lab.step(false)
+	check(Storage.write(lab,lab_path) == OK and original.snapshot() == original_state,"Lab experiment leaves main model unchanged")
+	check(Storage.slot_path(0) != Storage.slot_path(1) and Storage.slot_path(1) != Storage.slot_path(2) and Storage.slot_path(99).is_empty(),"Fixed isolated save paths")
+	for suffix in ["",".bak",".tmp",".bak.tmp"]:
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(lab_path+suffix))
+	var stress = Model.new(2026)
+	var start_us: int = Time.get_ticks_usec()
+	for i in range(2000):
+		stress.step()
+		if i % 100 == 0:
+			var ledger: Dictionary = stress.power
+			check(absf(ledger.generated+ledger.stored_before-ledger.used-ledger.lost-ledger.unused-ledger.stored_after)<0.00001,"Stress energy ledger")
+			check(stress.bits >= 0,"Stress Bits balance")
+			for amount in stress.stock:
+				check(amount >= 0,"Stress material balance")
+	check(restored.restore(stress.snapshot()) and restored.snapshot() == stress.snapshot(),"Longer run save roundtrip")
+	print("Stress 2000 ticks: nodes=",stress.occupied.size()," work=",stress.work_total," elapsed_us=",Time.get_ticks_usec()-start_us)
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

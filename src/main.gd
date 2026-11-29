@@ -32,11 +32,16 @@ var window_time: float = 0.0
 var measured_tps: float = 0.0
 var performance_picker: OptionButton
 var infection_picker: OptionButton
+var slot_picker: OptionButton
+var active_slot: int = 0
+var allow_autosave: bool = true
 
 func _ready() -> void:
 	var fresh = Model.new(int(Time.get_unix_time_from_system()))
 	model = fresh
 	var loaded: bool = Storage.load_into(model)
+	allow_autosave = loaded or not Storage.slot_exists(Storage.SAVE_PATH)
+	paused = not allow_autosave
 	camera = Camera2D.new()
 	add_child(camera)
 	camera.make_current()
@@ -62,6 +67,14 @@ func _ready() -> void:
 	_button(bar, "Max", func(): max_mode = true)
 	_button(bar, "Follow", func(): follow = true)
 	_button(bar, "Save", _save)
+	var lab_row = HBoxContainer.new()
+	column.add_child(lab_row)
+	slot_picker = OptionButton.new()
+	for name in ["Main","Lab A","Lab B"]:
+		slot_picker.add_item(name)
+	lab_row.add_child(slot_picker)
+	_button(lab_row,"Open slot",_open_slot)
+	_button(lab_row,"Clone to empty lab",_clone_slot)
 	inspect = Label.new()
 	column.add_child(inspect)
 	var experiment = HBoxContainer.new()
@@ -73,6 +86,7 @@ func _ready() -> void:
 	infection_picker = OptionButton.new()
 	infection_picker.add_item("Parasite",1)
 	infection_picker.add_item("Thermal",2)
+	infection_picker.add_item("Signal disruption",3)
 	infection_row.add_child(infection_picker)
 	_button(infection_row,"Inject simulation virus",_inject)
 	var controls = HBoxContainer.new()
@@ -105,7 +119,7 @@ func _ready() -> void:
 	cancel_button = _button(column,"Cancel first job",func(): model.cancel_job(0))
 	status = Label.new()
 	column.add_child(status)
-	status.text = "Save restored" if loaded else "New organism"
+	status.text = "Save restored" if loaded else ("New organism" if allow_autosave else "Existing save unreadable; saving disabled to preserve files")
 	var help = Label.new()
 	help.text = "Wheel: zoom | Right drag: pan | Left click: inspect"
 	column.add_child(help)
@@ -138,9 +152,61 @@ func _dismantle() -> void:
 	else:
 		status.text = "Only unreserved leaf components can be dismantled"
 
+func _save_current() -> Error:
+	if not allow_autosave:
+		return ERR_UNAVAILABLE
+	return Storage.write(model,Storage.slot_path(active_slot))
+
 func _save() -> void:
-	var err: Error = Storage.write(model)
-	status.text = "Saved at tick %d" % model.tick if err == OK else "Save error %d" % err
+	var err: Error = _save_current()
+	status.text = "Saved at tick %d" % model.tick if err == OK else "Save unavailable/error %d" % err
+
+func _activate_slot(slot: int, loaded_model) -> void:
+	model = loaded_model
+	active_slot = slot
+	allow_autosave = true
+	paused = true
+	selected = -1
+	follow = true
+	accumulator = 0.0
+	autosave = 0.0
+	ticks_window = 0
+	window_time = 0.0
+	measured_tps = 0.0
+	status.text = "Opened %s (paused)" % slot_picker.get_item_text(slot)
+
+func _open_slot() -> void:
+	var slot: int = slot_picker.selected
+	if slot == active_slot:
+		return
+	var loaded_model = Model.new(0)
+	if not Storage.load_into(loaded_model,Storage.slot_path(slot)):
+		status.text = "Slot empty or unreadable; no files changed"
+		return
+	if allow_autosave and _save_current() != OK:
+		status.text = "Current save failed; switch cancelled"
+		return
+	_activate_slot(slot,loaded_model)
+
+func _clone_slot() -> void:
+	var slot: int = slot_picker.selected
+	if slot <= 0 or slot == active_slot or not allow_autosave:
+		status.text = "Choose an unused laboratory slot"
+		return
+	var copy = Model.new(0)
+	if not copy.restore(model.snapshot()):
+		status.text = "Clone validation failed"
+		return
+	if Storage.slot_exists(Storage.slot_path(slot)):
+		status.text = "Laboratory already exists; open it instead"
+		return
+	if _save_current() != OK:
+		status.text = "Current save failed; clone cancelled"
+		return
+	if Storage.clone_new(copy,Storage.slot_path(slot)) != OK:
+		status.text = "Clone save failed"
+		return
+	_activate_slot(slot,copy)
 
 func _process(delta: float) -> void:
 	elapsed += delta
@@ -165,7 +231,7 @@ func _process(delta: float) -> void:
 		var target: float = clampf(minf(view.x,view.y)*0.40/(maxf(3.0,model.radius+1.0)*CELL),0.015,2.2)
 		camera.zoom = camera.zoom.lerp(Vector2.ONE*target,minf(delta*2.0,1.0))
 	autosave += delta
-	if autosave >= 30.0:
+	if autosave >= 30.0 and allow_autosave:
 		autosave = 0.0
 		_save()
 	_refresh()
@@ -178,7 +244,7 @@ func _refresh() -> void:
 		model.events[0] if not model.events.is_empty() else "Core awakened"]
 	hud.text += "\nFe %d C %d Co %d Ni %d | %.1f ticks/s%s" % [model.stock[3],model.stock[4],model.stock[5],model.stock[6],measured_tps," MAX" if max_mode else ""]
 	hud.text += "\nPower %.1f generated | %.1f used | %.1f stored" % [model.power.generated,model.power.used,model.power.stored_after]
-	hud.text += "\nBlueprints: %d | MK II research: %d/%d trials" % [6 if model.blueprint_unlocked("processor_mk2") else 5, model.research.trial_samples, Model.RESEARCH_SAMPLES]
+	hud.text += "\nSlot: %s | Blueprints: %d | MK II: %d/%d trials" % [slot_picker.get_item_text(active_slot),Model.COST.size() if model.blueprint_unlocked("processor_mk2") else Model.COST.size()-1, model.research.trial_samples, Model.RESEARCH_SAMPLES]
 	hud.text += "\nInfected %d | Detected %d | Recovered %d | Last peak %d" % [model.infected_count(),model.outbreak.detected,model.outbreak.recovered,model.outbreak.last_peak]
 	for i in range(blueprint_picker.item_count):
 		var kind: String = blueprint_picker.get_item_metadata(i)
@@ -204,7 +270,9 @@ func _refresh() -> void:
 		var n: Dictionary = model.nodes[selected]
 		inspect.text = "#%d %s | Health %.0f%% | Heat %.1f | Supply %.2f\nAge %d ticks | Work %d | Charge %.1f" % [
 			n.id,n.kind,n.health,n.heat,n.energy,model.tick-n.born,n.work,n.charge]
-		inspect.text += "\n%s%s | Immune memory P:%d T:%d" % [Model.INFECTION_NAMES[n.infection]," / quarantined" if n.isolated else "",n.immunity[0],n.immunity[1]]
+		inspect.text += "\n%s%s | Immune memory P:%d T:%d S:%d" % [Model.INFECTION_NAMES[n.infection]," / quarantined" if n.isolated else "",n.immunity[0],n.immunity[1],n.immunity[2]]
+		if n.kind == "security":
+			inspect.text += "\nSecurity monitoring: %s" % ("active" if n.security_active else "inactive")
 		if n.isolated:
 			inspect.text += " (%d/%d treatment)" % [n.treatment,Model.TREATMENT_TICKS]
 		var vein: Array = model.deep_deposits.get(n.pos,model.deposits.get(n.pos,[]))
@@ -266,6 +334,7 @@ func _draw() -> void:
 			"collector": color = Color("#83d58b")
 			"processor_mk2": color = Color("#b28bff")
 			"cooler": color = Color("#82e5ff")
+			"security": color = Color("#63d7a0")
 		match overlay:
 			1: color = Color("#36b7ec").lerp(Color("#ff5539"),clampf((n.heat-20.0)/35.0,0.0,1.0))
 			2: color = Color("#263741").lerp(Color("#ffe58c"),clampf(n.energy/12.0,0.0,1.0))
@@ -278,7 +347,7 @@ func _draw() -> void:
 				color = Color("#40535e") if n.infection == 0 else Color("#ef465b")
 				if n.isolated:
 					color = Color("#efb75b")
-				elif n.infection == 0 and (n.immunity[0] > 0 or n.immunity[1] > 0):
+				elif n.infection == 0 and (n.immunity[0] > 0 or n.immunity[1] > 0 or n.immunity[2] > 0):
 					color = Color("#5ce5aa")
 		if n.health <= 0.0 and overlay != 3:
 			color = Color("#8c3c42")
@@ -292,5 +361,5 @@ func _draw() -> void:
 			draw_rect(rect.grow(4.0),Color("#ffcf66"),false,2.0)
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_WM_CLOSE_REQUEST and is_instance_valid(status):
+	if what == NOTIFICATION_WM_CLOSE_REQUEST and is_instance_valid(status) and allow_autosave:
 		_save()
