@@ -707,7 +707,7 @@ func _initialize() -> void:
 	for field in ["hub_auto","auto_orders","local_mined"]:
 		v11.erase(field)
 	check(restored.restore(v11) and restored.hub_auto.is_empty() and restored.auto_orders == 0,"v11 preserves inventory with automation off")
-	print("Parallel fabrication benchmark: two 100-unit jobs completed in 100 ticks; second same-worker job waiting")
+	print("Parallel fabrication benchmark: two ",Model.FABRICATE_TICKS,"-unit jobs completed; second same-worker job waiting")
 	# Independent generation cannot be confused with stored-energy release.
 	var microgrid = Model.new(76)
 	microgrid._add(Vector2i.RIGHT,0,"processor")
@@ -1078,6 +1078,7 @@ func _initialize() -> void:
 	# Controlled frontier choices use actual outgoing power, not input
 	# energy alone. Force a known copper deposit without RNG dependence.
 	var frontier = Model.new(44)
+	frontier.growth_mode = 1
 	frontier.stock = [8,40,40,40,40,40,40]
 	frontier.bits = 150
 	frontier.growth_outgoing.resize(1)
@@ -1190,6 +1191,7 @@ func _initialize() -> void:
 	check(long_survey.emergency_surveys == 1,"Depleted distant vein cannot be collected twice")
 	# Actual deployment observations influence only a bounded score.
 	var experience_model = Model.new(521)
+	experience_model.growth_learning_enabled = true
 	for i in range(1,9):
 		experience_model._add(Vector2i(i,0),i-1,"processor" if i <= 4 else "resistor")
 		experience_model._start_growth_trial(i)
@@ -1245,6 +1247,9 @@ func _initialize() -> void:
 		record.erase("activity_count")
 		record.erase("activity_sum")
 	check(restored.restore(old_v21) and restored.growth_experience.processor.activity_count == 0 and restored.growth_experience.processor.count == 1,"v21 preserves reliability without inventing activity")
+	for i in range(2,5):
+		activity._add(Vector2i(i,0),i-1,"processor")
+	activity.growth_learning_enabled = true
 	activity.growth_experience["processor"] = {"count":4,"sum":4.0,"activity_count":4,"activity_sum":0.0}
 	check(activity.growth_prior("processor") < 0.0,"Reliable but inactive design receives negative preference")
 	activity.growth_learning_enabled = false
@@ -1253,6 +1258,7 @@ func _initialize() -> void:
 	# Paired seed tests report outcomes, not assumed superiority.
 	for study_seed in [11,29]:
 		var learned_growth = Model.new(study_seed)
+		learned_growth.growth_learning_enabled = true
 		var fixed_growth = Model.new(study_seed)
 		fixed_growth.growth_learning_enabled = false
 		for i in range(600):
@@ -1260,6 +1266,43 @@ func _initialize() -> void:
 			fixed_growth.step()
 		check(learned_growth.growth_experience.size() > 0 and fixed_growth.growth_experience.size() > 0,"Both arms collect real deployment observations")
 		print("Growth policy comparison seed ",study_seed,": learned nodes=",learned_growth.occupied.size()," work=",learned_growth.work_total," Cu=",learned_growth.stock[0]," control nodes=",fixed_growth.occupied.size()," work=",fixed_growth.work_total," Cu=",fixed_growth.stock[0])
+	# Player control: manual suppresses autonomous topology edits, while
+	# paid manual orders and computation remain live.
+	var gameplay = Model.new(492)
+	gameplay.growth_mode = 3
+	for i in range(120):
+		gameplay.step()
+	check(gameplay.nodes.size() == 1 and gameplay.work_total > 0,"Manual mode preserves topology and work")
+	check(gameplay.queue_fabrication("processor"),"Manual crafting remains enabled")
+	for i in range(Model.FABRICATE_TICKS):
+		gameplay.step()
+	check(gameplay.inventory.get("processor",0) == 1,"Manual fabrication finishes at new duration")
+	check(gameplay.queue_install("processor",0,false,Vector2i.RIGHT),"Manual installation queues")
+	for i in range(Model._install_duration(Vector2i.RIGHT)):
+		gameplay.step()
+	check(gameplay.occupied.has(Vector2i.RIGHT) and gameplay.nodes.size() == 2,"Manual installation completes without autonomous build")
+	check(restored.restore(gameplay.snapshot()) and restored.growth_mode == 3,"Growth mode persists")
+	var legacy_game = gameplay.snapshot()
+	legacy_game.version = 22
+	legacy_game.erase("growth_mode")
+	check(restored.restore(legacy_game) and restored.growth_mode == 0,"Old saves migrate to balanced")
+	var bad_mode = gameplay.snapshot()
+	bad_mode.growth_mode = 4
+	check(not restored.restore(bad_mode),"Invalid growth mode rejected")
+	gameplay.stock[0] = 10
+	gameplay.growth_mode = 2
+	check(not gameplay._can_autobuild("processor") and gameplay.fabrication_blocker("processor").is_empty(),"Conserve reserves copper for player crafting")
+	gameplay.growth_mode = 1
+	check(gameplay._can_autobuild("processor"),"Expansion permits affordable growth")
+	var old_order = Model.new(55)
+	check(old_order.queue_fabrication("processor"),"Legacy fabrication fixture")
+	old_order.jobs[0].total = Model.LEGACY_FABRICATE_TICKS
+	check(restored.restore(old_order.snapshot()) and restored.jobs[0].total == Model.LEGACY_FABRICATE_TICKS,"Existing long craft duration remains valid")
+	var old_install = Model.new(56)
+	old_install.inventory["processor"] = 1
+	check(old_install.queue_install("processor",0,false,Vector2i.RIGHT),"Legacy install fixture")
+	old_install.jobs[0].total = Model.LEGACY_INSTALL_TICKS+Model.LEGACY_DISTANCE_TICKS
+	check(restored.restore(old_install.snapshot()),"Existing long installation duration remains valid")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

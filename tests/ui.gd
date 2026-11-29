@@ -203,5 +203,17 @@ func _run() -> void:
 	await process_frame
 	check(game.history_graph.samples.size() >= 2 and game.history_summary.text.contains("work/tick"),"History graph uses actual saved observations")
 	await _capture("growth-history")
+	game.tabs.current_tab = 0
+	game._refresh()
+	check(game.overview_values[0].text == str(game.model.occupied.size()),"Overview tiles use live population")
+	game._set_growth_mode(3)
+	game._refresh()
+	check(game.growth_picker.selected == 3 and game.growth_mode_hint.text.contains("No autonomous"),"Growth policy reflected in UI")
+	var tick_before_step: int = game.model.tick
+	game.step_button.pressed.emit()
+	while game.model.step_pending:
+		await process_frame
+	check(game.paused and game.model.tick == tick_before_step+1,"Single step finishes exactly one tick")
+	await _capture("overview")
 	print("Graphical input tests: ",failures," failures")
 	quit(0 if failures == 0 else 1)

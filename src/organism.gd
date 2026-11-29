@@ -1,7 +1,10 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 22
+const VERSION = 23
+const GROWTH_MODES = ["Balanced","Expansion","Conserve","Manual"]
+const GROWTH_CADENCE = [6,3,12,0]
+const GROWTH_RESERVE = [4,0,12,0]
 const GROWTH_ACTIVITY_WEIGHT = 0.75
 const GROWTH_TRIAL_LIMIT = 64
 const GROWTH_TRIAL_INTERVAL = 10
@@ -76,9 +79,12 @@ const TREATMENT_TICKS = 8
 const OUTBREAK_START = {"started":-1,"last_duration":0,"peak":0,"last_peak":0,"cases":0,"detected":0,"recovered":0,"outbreaks":0}
 const MAX_JOBS = 8
 const BUILD_ENERGY = 0.35
-const FABRICATE_TICKS = 100
-const INSTALL_TICKS = 600
-const DISTANCE_TICKS = 20
+const FABRICATE_TICKS = 60
+const INSTALL_TICKS = 180
+const DISTANCE_TICKS = 8
+const LEGACY_FABRICATE_TICKS = 100
+const LEGACY_INSTALL_TICKS = 600
+const LEGACY_DISTANCE_TICKS = 20
 const RESEARCH_SAMPLES = 8
 const MK2_COST = 0.55
 const RESEARCH_START = {"standard_samples": 0, "trial_samples": 0, "standard_energy": 0.0, "trial_energy": 0.0, "inventor": -1, "discovered_tick": -1}
@@ -153,7 +159,8 @@ var growth_decision: String = "Observing frontier"
 # Only actual autonomous construction starts a deployment trial.
 var growth_trials: Dictionary = {}
 var growth_experience: Dictionary = {}
-var growth_learning_enabled: bool = true
+var growth_learning_enabled: bool = false
+var growth_mode: int = 0
 var growth_outgoing = PackedFloat64Array()
 # Transient addressed packets: at most two per processor per tick.
 var signal_pending: Array[Vector2i] = []
@@ -217,6 +224,9 @@ func _can_build(kind: String) -> bool:
 		if stock[i] < cost[i+1]:
 			return false
 	return true
+
+func _can_autobuild(kind: String) -> bool:
+	return growth_mode != 3 and _can_build(kind) and stock[0] >= COST[kind][1]+REPAIR_COPPER+GROWTH_RESERVE[growth_mode]
 
 func _pay(kind: String) -> void:
 	var cost: Array = COST[kind]
@@ -391,6 +401,10 @@ func queue_fabrication(kind: String, worker: int = 0, quantity: int = 1) -> bool
 static func _install_duration(pos: Vector2i, origin: Vector2i = Vector2i.ZERO) -> int:
 	var delta: Vector2i = pos-origin
 	return INSTALL_TICKS + DISTANCE_TICKS * (absi(delta.x) + absi(delta.y))
+
+static func _valid_install_duration(total: int, pos: Vector2i, origin: Vector2i) -> bool:
+	var delta: Vector2i = pos-origin
+	return total == _install_duration(pos,origin) or total == LEGACY_INSTALL_TICKS+LEGACY_DISTANCE_TICKS*(absi(delta.x)+absi(delta.y))
 
 func installation_preview(kind: String, selected: int, replace_part: bool = false, requested_site: Variant = null) -> Dictionary:
 	var result: Dictionary = {"reason":"","pos":null,"source":-1,"worker":selected,"target":-1,"total":0}
@@ -1400,7 +1414,7 @@ func _plan_power() -> void:
 				result = "existing power child"
 			elif pos == null:
 				result = "no free site"
-			elif built or not _can_build(kind) or stock[0] < COST[kind][1]+REPAIR_COPPER+POWER_PLAN_BUFFER:
+			elif built or not _can_autobuild(kind) or stock[0] < COST[kind][1]+REPAIR_COPPER+POWER_PLAN_BUFFER:
 				result = kind+" deferred (budget)"
 			else:
 				# Same paid raw-resource growth pathway as autonomous growth.
@@ -1486,14 +1500,15 @@ func _finish_step(allow_growth: bool) -> void:
 		# A brief recovery does not erase a persistent shortage. Count
 		# pressure up on low stock, down otherwise; bound it by elapsed time.
 		copper_drought = copper_drought+1 if stock[0] <= COPPER_PRESSURE else maxi(0,copper_drought-1)
-		if copper_drought >= SCARCITY_WAIT and stock[0] <= REPAIR_COPPER and tick % SCARCITY_WAIT == 0:
-			_reclaim_dormant_leaf()
-		_plan_power()
+		if growth_mode != 3:
+			if copper_drought >= SCARCITY_WAIT and stock[0] <= REPAIR_COPPER and tick % SCARCITY_WAIT == 0:
+				_reclaim_dormant_leaf()
+			_plan_power()
 	if tick % GROWTH_TRIAL_INTERVAL == 0 and not growth_trials.is_empty():
 		_observe_growth_trials()
 	if allow_growth and tick % AUTO_INTERVAL == 0:
 		_auto_logistics()
-	if allow_growth and tick % 12 == 0:
+	if allow_growth and growth_mode != 3 and tick % 12 == 0:
 		for n in nodes:
 			if try_reroute(n.id):
 				break
@@ -1510,9 +1525,13 @@ func _finish_step(allow_growth: bool) -> void:
 				repairs += 1
 				_log("Repaired #%d" % n.id)
 				break
-	if not allow_growth or tick % 3 != 0:
+	if not allow_growth:
 		return
-	_grow_frontier()
+	if growth_mode == 3:
+		growth_decision = "Manual construction"
+		return
+	if tick % GROWTH_CADENCE[growth_mode] == 0:
+		_grow_frontier()
 
 # Evaluate a bounded set of candidate sites with the last completed
 # power pass, actual local links and discovered material information.
@@ -1541,7 +1560,7 @@ func _growth_candidate(parent: Dictionary, pos: Vector2i) -> Dictionary:
 		# An independent generator only powers its own downstream
 		# frontier. Never add another starving ordinary load.
 		# Avoid splitting a functioning branch below its minimum.
-		if parent.energy < 0.5 or _has_power_child(parent.id) or not _can_build("generator"):
+		if parent.energy < 0.5 or _has_power_child(parent.id) or not _can_autobuild("generator"):
 			return {}
 		for direction in DIRECTIONS:
 			var adjacent: int = occupied.get(parent.pos+direction,-1)
@@ -1566,7 +1585,7 @@ func _growth_candidate(parent: Dictionary, pos: Vector2i) -> Dictionary:
 		choices = ["collector",processor,"processor","capacitor"] if rng.randf() < 0.25 else [processor,"processor","collector","capacitor"]
 	# Respect actual recipe affordability and protected emergency reserve.
 	for kind in choices:
-		if not _can_build(kind):
+		if not _can_autobuild(kind):
 			continue
 		var score: float = minf(supply,6.0)*0.6 + parent.health/100.0
 		if parent.signal_ok+parent.signal_failed >= SIGNAL_SCORE_SAMPLES:
@@ -1647,6 +1666,11 @@ func growth_prior(kind: String) -> float:
 	return GROWTH_LEARN_WEIGHT*(2.0*score-1.0)
 
 func _grow_frontier() -> void:
+	if growth_mode == 3:
+		return
+	if stock[0] <= REPAIR_COPPER+GROWTH_RESERVE[growth_mode]:
+		growth_decision = "Preserving player construction reserve"
+		return
 	var best: Dictionary = {}
 	for attempt in range(mini(GROWTH_CANDIDATES,nodes.size()*4)):
 		var parent: Dictionary = nodes[rng.randi_range(0,nodes.size()-1)]
@@ -1717,7 +1741,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision, "growth_trials":growth_trials.duplicate(true), "growth_experience":growth_experience.duplicate(true), "growth_learning_enabled":growth_learning_enabled}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision, "growth_trials":growth_trials.duplicate(true), "growth_experience":growth_experience.duplicate(true), "growth_learning_enabled":growth_learning_enabled,"growth_mode":growth_mode}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -1743,7 +1767,8 @@ func restore(data: Dictionary) -> bool:
 	var old_signals: bool = old_frontier or data.get("version") == 19
 	var old_growth_learning: bool = old_signals or data.get("version") == 20
 	var old_activity: bool = old_growth_learning or data.get("version") == 21
-	if (not old_activity and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_gameplay: bool = old_activity or data.get("version") == 22
+	if (not old_gameplay and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -2034,17 +2059,17 @@ func restore(data: Dictionary) -> bool:
 				if job.source != 0 or not next_hubs.has(job.worker) or job.target != -1 or job.pos != incoming[job.worker].pos or job.total != _delivery_duration(job.pos):
 					return false
 			elif job.mode == "fabricate":
-				if job.source not in [0,job.worker] or (job.worker != 0 and not next_hubs.has(job.worker)) or job.target != -1 or job.pos != incoming[job.worker].pos or job.total != FABRICATE_TICKS:
+				if job.source not in [0,job.worker] or (job.worker != 0 and not next_hubs.has(job.worker)) or job.target != -1 or job.pos != incoming[job.worker].pos or job.total not in [FABRICATE_TICKS,LEGACY_FABRICATE_TICKS]:
 					return false
 			elif job.mode == "place":
-				if job.target != -1 or index.has(job.pos) or reserved.has(job.pos) or (job.pos-incoming[job.worker].pos).length_squared() != 1 or job.total != _install_duration(job.pos,incoming[job.source].pos):
+				if job.target != -1 or index.has(job.pos) or reserved.has(job.pos) or (job.pos-incoming[job.worker].pos).length_squared() != 1 or not _valid_install_duration(job.total,job.pos,incoming[job.source].pos):
 					return false
 				reserved[job.pos] = true
 			else:
 				if job.target <= 0 or job.target >= incoming.size() or replacements.has(job.target):
 					return false
 				var target: Dictionary = incoming[job.target]
-				if target.retired or target.parent != job.worker or target.pos != job.pos or not is_processor(target.kind) or not is_processor(job.kind) or target.kind == job.kind or job.total != _install_duration(job.pos,incoming[job.source].pos):
+				if target.retired or target.parent != job.worker or target.pos != job.pos or not is_processor(target.kind) or not is_processor(job.kind) or target.kind == job.kind or not _valid_install_duration(job.total,job.pos,incoming[job.source].pos):
 					return false
 				replacements[job.target] = true
 		next_jobs = validated_jobs
@@ -2184,7 +2209,12 @@ func restore(data: Dictionary) -> bool:
 		next_growth_decision = data.growth_decision
 	var next_growth_trials: Dictionary = {}
 	var next_growth_experience: Dictionary = {}
-	var next_growth_learning_enabled: bool = true
+	var next_growth_learning_enabled: bool = false
+	var next_growth_mode: int = 0
+	if not old_gameplay:
+		if not data.get("growth_mode") is int or data.growth_mode < 0 or data.growth_mode >= GROWTH_MODES.size():
+			return false
+		next_growth_mode = data.growth_mode
 	if not old_activity:
 		if not data.get("growth_learning_enabled") is bool:
 			return false
@@ -2259,6 +2289,7 @@ func restore(data: Dictionary) -> bool:
 	growth_trials = next_growth_trials
 	growth_experience = next_growth_experience
 	growth_learning_enabled = next_growth_learning_enabled
+	growth_mode = next_growth_mode
 	growth_outgoing.clear()
 	signal_pending.clear()
 	signals_ok = next_signals_ok

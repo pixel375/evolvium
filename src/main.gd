@@ -139,6 +139,13 @@ var history_summary: Label
 var controller_cursor: bool = false
 var controller_marker: Label
 var ui_root: Control
+var growth_picker: Choice
+var growth_mode_hint: Label
+var overview_values: Array[Label] = []
+var copper_meter: ProgressBar
+var copper_caption: Label
+var power_caption: Label
+var step_button: Button
 
 func _ready() -> void:
 	_install_input_actions()
@@ -171,6 +178,12 @@ func _ready() -> void:
 	title_label.add_theme_font_size_override("font_size",22)
 	toolbar.add_child(title_label)
 	pause_button = _button(toolbar,"Pause",_toggle_pause)
+	step_button = Button.new()
+	step_button.text = "Step"
+	step_button.custom_minimum_size.y = 36
+	toolbar.add_child(step_button)
+	step_button.pressed.connect(_single_tick)
+	step_button.tooltip_text = "Pause and advance exactly one simulation tick"
 	for rate in [1,4,16]:
 		var b: Button = _button(toolbar,"%dx" % rate,_set_speed.bind(float(rate)))
 		b.toggle_mode = true
@@ -206,22 +219,46 @@ func _ready() -> void:
 	tabs = TabContainer.new()
 	dock.add_child(tabs)
 	var overview = _page("Observe")
-	hud = _label(overview)
+	_section(overview,"ORGANISM")
+	var metrics = GridContainer.new()
+	metrics.columns = 2
+	overview.add_child(metrics)
+	for caption in ["COMPONENTS","BITS","TICK","WORK"]:
+		var tile: VBoxContainer = _card(metrics)
+		var title: Label = _label(tile)
+		title.text = caption
+		title.add_theme_font_size_override("font_size",12)
+		title.add_theme_color_override("font_color",Color("#8ea9b4"))
+		var value: Label = _label(tile)
+		value.add_theme_font_size_override("font_size",21)
+		overview_values.append(value)
+	var resource_card: VBoxContainer = _card(overview)
+	var copper_row = HBoxContainer.new()
+	resource_card.add_child(copper_row)
+	var copper_icon: TextureRect = _item_icon(copper_row,"Cu")
+	copper_icon.custom_minimum_size = Vector2(26,26)
+	copper_caption = _label(copper_row)
+	copper_caption.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	copper_meter = _meter(resource_card,Color("#d59163"))
+	power_caption = _label(resource_card)
+	_button(resource_card,"Open inventory",_open_inventory)
+	_section(overview,"AUTONOMOUS GROWTH")
+	growth_picker = Choice.new()
+	for mode in Model.GROWTH_MODES:
+		growth_picker.add_item(mode)
+	growth_picker.item_selected.connect(func(index): _run_action(_set_growth_mode.bind(index)))
+	overview.add_child(growth_picker)
+	growth_mode_hint = _label(overview)
 	growth_status = _label(overview)
 	growth_status.add_theme_color_override("font_color",Color("#f3c96e"))
+	hud = _label(overview)
+	hud.hide()
 	_section(overview,"VIEW")
 	var overlay_picker = Choice.new()
 	for name in ["Circuit","Heat","Energy","Health","Resources","Infection"]:
 		overlay_picker.add_item(name)
 	overlay_picker.item_selected.connect(func(index): overlay = index; render_elapsed = 1.0)
 	overview.add_child(overlay_picker)
-	_section(overview,"PERFORMANCE")
-	performance_picker = Choice.new()
-	for name in ["Eco","Balanced","Performance","High"]:
-		performance_picker.add_item(name)
-	performance_picker.select(1)
-	performance_picker.item_selected.connect(func(index): budget = [2000,6000,10000,14000][index])
-	overview.add_child(performance_picker)
 	_section(overview,"SELECTED COMPONENT")
 	selected_card = _card(overview)
 	var selected_row = HBoxContainer.new()
@@ -267,6 +304,13 @@ func _ready() -> void:
 	history_summary = _label(history_card)
 	history_graph = HistoryGraph.new()
 	history_card.add_child(history_graph)
+	_section(data,"PERFORMANCE")
+	performance_picker = Choice.new()
+	for name in ["Eco","Balanced","Performance","High"]:
+		performance_picker.add_item(name)
+	performance_picker.select(1)
+	performance_picker.item_selected.connect(func(index): budget = [2000,6000,10000,14000][index])
+	data.add_child(performance_picker)
 	_section(data,"DIAGNOSTICS")
 	details = _label(data)
 	_section(data,"BLUEPRINT CATALOG")
@@ -291,7 +335,7 @@ func _ready() -> void:
 func _card(parent: Control) -> VBoxContainer:
 	var panel = PanelContainer.new()
 	var style = StyleBoxFlat.new()
-	style.bg_color = Color("#182a34")
+	style.bg_color = Color("#192b36")
 	style.border_color = Color("#304955")
 	style.set_border_width_all(1)
 	style.set_corner_radius_all(7)
@@ -363,6 +407,23 @@ func _meter(parent: Control, color: Color) -> ProgressBar:
 	meter.add_theme_stylebox_override("background",back)
 	parent.add_child(meter)
 	return meter
+
+func _open_inventory() -> void:
+	tabs.current_tab = 4
+	_show_stock(0)
+
+func _set_growth_mode(mode: int) -> void:
+	if mode < 0 or mode >= Model.GROWTH_MODES.size():
+		return
+	model.growth_mode = mode
+	status.text = "Growth policy: "+Model.GROWTH_MODES[mode]
+
+func _single_tick() -> void:
+	paused = true
+	accumulator = 0.0
+	if not model.step_pending:
+		model.begin_step()
+	status.text = "Advancing one tick"
 
 func _open_install() -> void:
 	tabs.current_tab = 1
@@ -673,7 +734,7 @@ func _refresh_workshop() -> void:
 	install_shortcut.disabled = total == 0
 	orders_shortcut.disabled = total == 0
 	orders_shortcut.text = "Install %s (%d ready)" % [Items.NAMES[kind],total]
-	craft_location.text = "Fabrication at %s · %d work units" % ["Core" if worker == 0 else "Hub #%d" % worker,Model.FABRICATE_TICKS]
+	craft_location.text = "Factory: %s · %d powered ticks / part" % ["Core" if worker == 0 else "Hub #%d" % worker,Model.FABRICATE_TICKS]
 	craft_location_button.visible = model.hub_stock.has(selected)
 	craft_location_button.text = "Use selected hub instead" if worker == 0 else "Use core instead"
 	for i in range(recipe_rows.size()):
@@ -774,7 +835,7 @@ func _make_theme() -> Theme:
 	var theme = Theme.new()
 	theme.default_font_size = 15
 	var panel_style = StyleBoxFlat.new()
-	panel_style.bg_color = Color("#101d27")
+	panel_style.bg_color = Color("#101b25")
 	panel_style.border_color = Color("#2a424c")
 	panel_style.set_border_width_all(1)
 	panel_style.content_margin_left = 12
@@ -785,7 +846,7 @@ func _make_theme() -> Theme:
 	theme.set_stylebox("panel","TabContainer",panel_style)
 	for state in ["normal","hover","pressed","disabled","focus"]:
 		var style = StyleBoxFlat.new()
-		style.bg_color = Color("#1c303d") if state == "normal" else (Color("#284b54") if state in ["hover","pressed","focus"] else Color("#15212a"))
+		style.bg_color = Color("#20323f") if state == "normal" else (Color("#23564f") if state == "pressed" else Color("#29444d") if state in ["hover","focus"] else Color("#15212a"))
 		style.border_color = Color("#65ddc8") if state == "focus" else Color("#34505b")
 		style.set_border_width_all(1)
 		style.set_corner_radius_all(5)
@@ -797,6 +858,9 @@ func _make_theme() -> Theme:
 	theme.set_color("font_color","Label",Color("#d7e7eb"))
 	theme.set_color("font_color","Button",Color("#d7e7eb"))
 	theme.set_color("font_disabled_color","Button",Color("#78868c"))
+	theme.set_color("font_selected_color","TabContainer",Color("#82f2d4"))
+	theme.set_color("font_unselected_color","TabContainer",Color("#9aabb5"))
+	theme.set_color("font_hovered_color","TabContainer",Color("#e3fcf5"))
 	theme.set_constant("separation","VBoxContainer",8)
 	theme.set_constant("separation","HBoxContainer",5)
 	theme.set_font_size("font_size","TabContainer",14)
@@ -1168,12 +1232,19 @@ func _refresh() -> void:
 	pause_button.text = "Resume" if paused else "Pause"
 	for i in range(speed_buttons.size()):
 		speed_buttons[i].set_pressed_no_signal((max_mode and i == 3) or (not max_mode and i < 3 and speed == [1.0,4.0,16.0][i]))
-	hud.text = "Tick %d · %d components\nBits %d · Work %d\nCu %d   Si %d   Al %d\nFe %d   C %d   Co %d   Ni %d\nPower %.1f generated / %.1f used\nStored %.1f · Infected %d" % [model.tick,model.occupied.size(),model.bits,model.work_total,model.stock[0],model.stock[1],model.stock[2],model.stock[3],model.stock[4],model.stock[5],model.stock[6],model.power.generated,model.power.used,model.power.stored_after,model.infected_count()]
-	growth_status.text = "Copper pressure %d · Surveys %d · Reclaimed %d" % [model.copper_drought,model.emergency_surveys,model.reclaimed_leaves]
-	growth_status.text += "\nTreasury target %d Bits · %s" % [model.treasury_target(),"Issuance paused (balance retained)" if model.bits >= model.treasury_target() else "Issuing for completed work"]
-	growth_status.text += "\nPreventive services %d" % model.service_total
-	growth_status.text += "\nFrontier: %s\nMapped sites %d" % [model.growth_decision,model.diagnostic_surveys]
+	for i in range(overview_values.size()):
+		overview_values[i].text = str([model.occupied.size(),model.bits,model.tick,model.work_total][i])
+	copper_caption.text = "Copper  %d" % model.stock[0]
+	copper_meter.max_value = maxf(20.0,float(model.stock[0]))
+	copper_meter.value = model.stock[0]
+	power_caption.text = "Power %.1f generated · %.1f used\n%d infected" % [model.power.generated,model.power.used,model.infected_count()]
+	growth_picker.select(model.growth_mode)
+	growth_mode_hint.text = ["Steady growth · keeps 4 Cu for player builds","Fast growth · repair reserve only","Slow growth · keeps 12 Cu for player builds","No autonomous topology changes; repairs and mining continue"][model.growth_mode]
+	growth_status.text = model.growth_decision
+	if model.stock[0] <= Model.COPPER_PRESSURE:
+		growth_status.text += "\nCopper shortage"
 	details.text = "Tick CPU %.2f ms · Draw CPU %.2f ms\nRendered %d · Repairs %d\nProspected %d · Reroutes %d\nHubs %d · Auto orders %d\nPower plans %d · Built %d\nDetected %d · Recovered %d\nVariants %d · Extra care %d\nPeer lessons %d/%d" % [last_tick_ms,draw_ms,drawn_items,model.repairs,model.prospect_total,model.reroutes,model.hub_stock.size(),model.auto_orders,model.power_regions.size(),model.power_builds,model.outbreak.detected,model.outbreak.recovered,model.mutation_total,model.intensive_total,model.peer_learned,model.peer_sent]
+	details.text += "\nCopper pressure %d · Surveys %d · Reclaimed %d\nTreasury target %d · Mapped sites %d" % [model.copper_drought,model.emergency_surveys,model.reclaimed_leaves,model.treasury_target(),model.diagnostic_surveys]
 	details.text += "\nUnissued work rewards %d · Preventive services %d" % [model.withheld_bits,model.service_total]
 	details.text += "\nSignal checks: %d acknowledged / %d failed" % [model.signals_ok,model.signals_failed]
 	details.text += "\nDeployment observations: %d active" % model.growth_trials.size()
@@ -1190,7 +1261,7 @@ func _refresh() -> void:
 	mutation_button.text = "Variation on" if model.mutation_enabled else "Variation off"
 	care_button.text = "Adaptive care on" if model.adaptive_care else "Adaptive care off"
 	sharing_button.text = "Peer learning on" if model.sharing_enabled else "Peer learning off"
-	growth_learning_button.text = "Construction learning on" if model.growth_learning_enabled else "Construction learning off"
+	growth_learning_button.text = "Experimental construction learning: on" if model.growth_learning_enabled else "Experimental construction learning: off"
 	var chosen: String = chosen_kind
 	if tabs.current_tab == 1:
 		_refresh_workshop()
