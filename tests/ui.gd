@@ -54,9 +54,40 @@ func _run() -> void:
 	await _mouse(scroll_at,MOUSE_BUTTON_WHEEL_DOWN,true)
 	await process_frame
 	check(scroll.scroll_vertical > 0,"Wheel scrolls sidebar")
-	var current: int = game.blueprint_picker.selected
-	game.blueprint_picker.next.pressed.emit()
-	check(game.blueprint_picker.selected != current,"Inline blueprint selector changes selection")
+	# Complete the actual workshop journey: choose a blueprint, reserve
+	# materials, view a queued order, cancel and then craft/install.
+	scroll.scroll_vertical = 0
+	await process_frame
+	var processor: Button = game.blueprint_cards["processor"]
+	await _mouse(processor.get_global_rect().get_center(),MOUSE_BUTTON_LEFT,true)
+	await _mouse(processor.get_global_rect().get_center(),MOUSE_BUTTON_LEFT,false)
+	check(game.chosen_kind == "processor" and game.workshop_mode == 1,"Blueprint card opens recipe")
+	check(game.recipe_icon.texture != null and not game.craft_button.disabled,"Visual recipe available")
+	var before_copper: int = game.model.stock[0]
+	game.craft_button.pressed.emit()
+	check(game.model.jobs.size() == 1 and game.workshop_mode == 2,"Craft queues order and opens tracker")
+	check(game.order_cards[0].panel.visible and game.model.stock[0] == before_copper-4,"Order card and reserved inventory visible")
+	game.order_cards[0].cancel.pressed.emit()
+	check(game.model.jobs.is_empty() and game.model.stock[0] == before_copper,"Specific order cancellation refunds materials")
+	game._choose_blueprint("battery")
+	check(game.craft_button.disabled and not game.craft_hint.text.is_empty(),"Missing recipe explained and disabled")
+	game._choose_blueprint("processor")
+	game.craft_button.pressed.emit()
+	for i in range(game.model.FABRICATE_TICKS):
+		game.model.step(false)
+	game._choose_blueprint("processor")
+	check(game.model.inventory.get("processor",0) == 1 and not game.place_button.disabled,"Completed part enables installation")
+	game._next_socket()
+	game._refresh()
+	var target = game.socket_preview
+	game.place_button.pressed.emit()
+	check(game.model.jobs.size() == 1 and game.model.jobs[0].pos == target,"Installation uses selected socket")
+	game.order_cards[0].cancel.pressed.emit()
+	game.tabs.current_tab = 4
+	game._refresh()
+	check(game.stock_parts["processor"].text.contains("1 here"),"Finished stock visual tile shows refunded part")
+	check(game.stock_materials[0].text.contains("Copper"),"Raw material tile labelled")
+	game.tabs.current_tab = 1
 	game.dock_button.pressed.emit()
 	check(not game.dock.visible,"Panel collapses")
 	game.dock_button.pressed.emit()

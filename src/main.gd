@@ -5,6 +5,7 @@ const Storage = preload("res://src/storage.gd")
 const CELL = 38.0
 const Choice = preload("res://src/inline_choice.gd")
 const DOCK_WIDTH = 340.0
+const Items = preload("res://src/item_visuals.gd")
 const Spatial = preload("res://src/spatial_index.gd")
 const OVERVIEW_ZOOM = 0.12
 var model = Model.new()
@@ -20,7 +21,6 @@ var autosave: float = 0.0
 var selected: int = -1
 var elapsed: float = 0.0
 var dragging: bool = false
-var blueprint_picker: Choice
 var inventory_label: Label
 var queue_label: Label
 var craft_button: Button
@@ -72,6 +72,34 @@ var deferred_actions: Array[Callable] = []
 var speed_buttons: Array[Button] = []
 var top_panel: PanelContainer
 var bottom_panel: PanelContainer
+var workshop_pages: Array[VBoxContainer] = []
+var workshop_nav: Array[Button] = []
+var workshop_mode: int = 0
+var chosen_kind: String = "processor"
+var blueprint_cards: Dictionary = {}
+var recipe_title: Label
+var recipe_icon: TextureRect
+var recipe_description: Label
+var recipe_rows: Array[Label] = []
+var craft_location: Label
+var craft_location_button: Button
+var craft_at_core: bool = false
+var craft_hint: Label
+var place_hint: Label
+var replace_hint: Label
+var supply_hint: Label
+var site_button: Button
+var socket_index: int = 0
+var socket_preview: Variant = null
+var region_controls: VBoxContainer
+var stock_location: Label
+var stock_switch: Button
+var stock_hub_view: bool = false
+var stock_materials: Array[Label] = []
+var stock_parts: Dictionary = {}
+var stock_summary: Label
+var order_cards: Array[Dictionary] = []
+var selection_card: Label
 
 func _ready() -> void:
 	_install_input_actions()
@@ -161,26 +189,7 @@ func _ready() -> void:
 	power_plan_button = _button(overview,"Plan regional power",_toggle_power_plan)
 	_label(overview).text = "Click a chip to inspect. Wheel zooms circuit; right/middle drag or WASD pans. Controller: left stick pan, triggers zoom, D-pad and A navigate controls. Tab cycles focus."
 	var build = _page("Build")
-	_section(build,"BLUEPRINT")
-	blueprint_picker = Choice.new()
-	for kind in Model.COST:
-		blueprint_picker.add_item(kind.replace("_"," ").capitalize())
-		blueprint_picker.set_item_metadata(blueprint_picker.item_count-1,kind)
-	build.add_child(blueprint_picker)
-	blueprint_picker.item_selected.connect(func(_index): ui_elapsed = 1.0)
-	inventory_label = _label(build)
-	craft_button = _button(build,"Fabricate",_fabrication_request.bind("fabricate"))
-	place_button = _button(build,"Place near selection",_fabrication_request.bind("place"))
-	replace_button = _button(build,"Replace selected processor",_fabrication_request.bind("replace"))
-	_section(build,"REGIONAL SUPPLY")
-	supply_button = _button(build,"Supply hub",_supply_hub)
-	return_raw_button = _button(build,"Return hub materials",_return_hub.bind(false))
-	return_part_button = _button(build,"Return selected part",_return_hub.bind(true))
-	auto_button = _button(build,"Auto stock",_toggle_hub_auto)
-	_section(build,"ACTIVE ORDERS")
-	queue_label = _label(build)
-	cancel_button = _button(build,"Cancel oldest job",_cancel_job)
-	cancel_worker_button = _button(build,"Cancel selected worker job",_cancel_worker_job)
+	_make_workshop(build)
 	var lab = _page("Lab")
 	_section(lab,"SAVED ORGANISMS")
 	slot_picker = Choice.new()
@@ -207,8 +216,294 @@ func _ready() -> void:
 	discovery_label = _label(data)
 	_section(data,"HISTORY")
 	history_label = _label(data)
+	_make_stock(_page("Stock"))
+	tabs.tab_changed.connect(func(_index): _refresh_if_ready())
 	_refresh()
 	pause_button.grab_focus()
+
+func _card(parent: Control) -> VBoxContainer:
+	var panel = PanelContainer.new()
+	var style = StyleBoxFlat.new()
+	style.bg_color = Color("#182a34")
+	style.border_color = Color("#304955")
+	style.set_border_width_all(1)
+	style.set_corner_radius_all(7)
+	style.content_margin_left = 9
+	style.content_margin_right = 9
+	style.content_margin_top = 8
+	style.content_margin_bottom = 8
+	panel.add_theme_stylebox_override("panel",style)
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	parent.add_child(panel)
+	var content = VBoxContainer.new()
+	panel.add_child(content)
+	return content
+
+func _item_icon(parent: Control, kind: String) -> TextureRect:
+	var image = TextureRect.new()
+	image.texture = Items.texture(kind)
+	image.custom_minimum_size = Vector2(36,36)
+	image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	image.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	parent.add_child(image)
+	return image
+
+func _item_button(parent: Control, kind: String, action: Callable) -> Button:
+	var b: Button = _button(parent,Items.NAMES.get(kind,kind),action)
+	b.icon = Items.texture(kind)
+	b.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	b.custom_minimum_size.y = 48
+	b.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	return b
+
+func _workshop_page(parent: VBoxContainer) -> VBoxContainer:
+	var page = VBoxContainer.new()
+	parent.add_child(page)
+	workshop_pages.append(page)
+	return page
+
+func _show_workshop(mode: int) -> void:
+	workshop_mode = mode
+	for i in range(workshop_pages.size()):
+		workshop_pages[i].visible = i == mode
+		workshop_nav[i].set_pressed_no_signal(i == mode)
+	var scroll: ScrollContainer = tabs.get_tab_control(1)
+	scroll.set_deferred("scroll_vertical",0)
+	_refresh_if_ready()
+
+func _choose_blueprint(kind: String) -> void:
+	chosen_kind = kind
+	tabs.current_tab = 1
+	_show_workshop(1)
+
+func _make_workshop(parent: VBoxContainer) -> void:
+	var nav = HBoxContainer.new()
+	parent.add_child(nav)
+	for i in range(3):
+		var button: Button = _button(nav,["Catalog","Craft","Orders"][i],_show_workshop.bind(i))
+		button.toggle_mode = true
+		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		workshop_nav.append(button)
+	var catalog = _workshop_page(parent)
+	_section(catalog,"CHOOSE A BLUEPRINT")
+	_label(catalog).text = "Select a component to see its purpose, materials and installation cost."
+	for group in [["COMPUTING",["processor","processor_mk2","security"]],["POWER & COOLING",["collector","generator","capacitor","battery","regulator","resistor","cooler"]],["RESOURCES & LOGISTICS",["extractor","hub"]]]:
+		_section(catalog,group[0])
+		for kind in group[1]:
+			var b: Button = _item_button(catalog,kind,_choose_blueprint.bind(kind))
+			b.tooltip_text = Items.DESCRIPTION[kind]
+			blueprint_cards[kind] = b
+	var craft = _workshop_page(parent)
+	var intro: VBoxContainer = _card(craft)
+	var row = HBoxContainer.new()
+	intro.add_child(row)
+	recipe_icon = _item_icon(row,"processor")
+	recipe_title = _label(row)
+	recipe_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	recipe_title.add_theme_font_size_override("font_size",19)
+	recipe_description = _label(intro)
+	inventory_label = _label(intro)
+	_section(craft,"1   FABRICATE A PART")
+	craft_location = _label(craft)
+	craft_location_button = _button(craft,"Switch fabrication location",_toggle_craft_location)
+	var ingredients = _card(craft)
+	for i in range(Model.MATERIALS.size()):
+		var ingredient = HBoxContainer.new()
+		ingredients.add_child(ingredient)
+		_item_icon(ingredient,Model.SYMBOLS[i])
+		var value: Label = _label(ingredient)
+		value.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		recipe_rows.append(value)
+	craft_hint = _label(craft)
+	craft_button = _button(craft,"Craft one part",_fabrication_request.bind("fabricate"))
+	_section(craft,"2   INSTALL ON CIRCUIT")
+	selection_card = _label(craft)
+	site_button = _button(craft,"Next empty socket",_next_socket)
+	place_hint = _label(craft)
+	place_button = _button(craft,"Install part",_fabrication_request.bind("place"))
+	replace_hint = _label(craft)
+	replace_button = _button(craft,"Upgrade / replace processor",_fabrication_request.bind("replace"))
+	region_controls = VBoxContainer.new()
+	craft.add_child(region_controls)
+	_section(region_controls,"REGIONAL SUPPLY HUB")
+	supply_hint = _label(region_controls)
+	supply_button = _button(region_controls,"Ship recipe materials here",_supply_hub)
+	return_raw_button = _button(region_controls,"Return raw materials to core",_return_hub.bind(false))
+	return_part_button = _button(region_controls,"Return selected part to core",_return_hub.bind(true))
+	auto_button = _button(region_controls,"Auto stock",_toggle_hub_auto)
+	var orders = _workshop_page(parent)
+	_section(orders,"MANUFACTURING & CONSTRUCTION")
+	queue_label = _label(orders)
+	_label(orders).text = "Workers advance independently when powered. Cancel an order from its own card."
+	for i in range(Model.MAX_JOBS):
+		var card: VBoxContainer = _card(orders)
+		var name: Label = _label(card)
+		name.add_theme_color_override("font_color",Color("#75f5df"))
+		var progress = ProgressBar.new()
+		progress.custom_minimum_size.y = 12
+		progress.show_percentage = false
+		card.add_child(progress)
+		var info: Label = _label(card)
+		var cancel = Button.new()
+		cancel.text = "Cancel order"
+		cancel.custom_minimum_size.y = 36
+		card.add_child(cancel)
+		cancel.pressed.connect(func(): _request_cancel_card(i))
+		order_cards.append({"panel":card.get_parent(),"name":name,"progress":progress,"info":info,"cancel":cancel,"job":null})
+	cancel_button = _button(orders,"Cancel oldest order",_cancel_job)
+	cancel_worker_button = _button(orders,"Cancel selected worker's order",_cancel_worker_job)
+	# Keep only the visible workshop page in the scroll layout.
+	for i in range(workshop_pages.size()):
+		workshop_pages[i].visible = i == 0
+		workshop_nav[i].set_pressed_no_signal(i == 0)
+
+func _make_stock(parent: VBoxContainer) -> void:
+	_section(parent,"INVENTORY")
+	stock_location = _label(parent)
+	stock_switch = _button(parent,"View selected hub",_toggle_stock_location)
+	stock_summary = _label(parent)
+	_section(parent,"RAW MATERIALS")
+	var grid = GridContainer.new()
+	grid.columns = 2
+	parent.add_child(grid)
+	for i in range(Model.MATERIALS.size()):
+		var tile: VBoxContainer = _card(grid)
+		var row = HBoxContainer.new()
+		tile.add_child(row)
+		_item_icon(row,Model.SYMBOLS[i])
+		var label: Label = _label(row)
+		label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		stock_materials.append(label)
+	_section(parent,"FINISHED COMPONENTS")
+	_label(parent).text = "Available parts only; reserved and in-transit items appear under Orders."
+	for kind in Model.COST:
+		var b: Button = _item_button(parent,kind,_choose_blueprint.bind(kind))
+		stock_parts[kind] = b
+
+func _toggle_stock_location() -> void:
+	stock_hub_view = not stock_hub_view
+
+func _toggle_craft_location() -> void:
+	craft_at_core = not craft_at_core
+
+func _craft_worker() -> int:
+	return selected if not craft_at_core and model.hub_stock.has(selected) else 0
+
+func _next_socket() -> void:
+	if selected < 0 or selected >= model.nodes.size():
+		return
+	if socket_preview != null:
+		var direction: Vector2i = socket_preview-model.nodes[selected].pos
+		var index: int = Model.DIRECTIONS.find(direction)
+		socket_index = (index+1)%4
+	else:
+		socket_index = (socket_index+1)%4
+
+func _socket() -> Variant:
+	if selected < 0 or selected >= model.nodes.size() or model.nodes[selected].retired:
+		return null
+	for offset in range(4):
+		var pos: Vector2i = model.nodes[selected].pos+Model.DIRECTIONS[(socket_index+offset)%4]
+		if not model.occupied.has(pos) and not model._reserved_position(pos):
+			return pos
+	return null
+
+func _request_cancel_card(index: int) -> void:
+	var job = order_cards[index].job
+	if job != null:
+		_run_action(_cancel_order.bind(job))
+
+func _cancel_order(job: Dictionary) -> void:
+	if not _at_boundary():
+		return
+	for i in range(model.jobs.size()):
+		if is_same(model.jobs[i],job):
+			model.cancel_job(i)
+			status.text = "Order cancelled; applicable reservations returned"
+			return
+	status.text = "Order already completed"
+
+func _refresh_workshop() -> void:
+	var kind: String = chosen_kind
+	var cost: Array = Model.COST[kind]
+	var worker: int = _craft_worker()
+	var source: Array = model.stock if worker == 0 else model.hub_stock[worker]
+	for key in blueprint_cards:
+		var available: bool = model.blueprint_unlocked(key)
+		var button: Button = blueprint_cards[key]
+		button.text = "%s\n%s" % [Items.NAMES[key],"%d parts available" % model.total_parts(key) if available else "Research required"]
+		button.tooltip_text = Items.DESCRIPTION[key]
+	recipe_title.text = Items.NAMES[kind]
+	recipe_icon.texture = Items.texture(kind)
+	recipe_description.text = Items.DESCRIPTION[kind]
+	inventory_label.text = "%d finished parts available across organism" % model.total_parts(kind)
+	craft_location.text = "Fabrication at %s · %d work units" % ["Core" if worker == 0 else "Hub #%d" % worker,Model.FABRICATE_TICKS]
+	craft_location_button.visible = model.hub_stock.has(selected)
+	craft_location_button.text = "Use selected hub instead" if worker == 0 else "Use core instead"
+	for i in range(recipe_rows.size()):
+		var needed: int = cost[i+1] if i+1 < cost.size() else 0
+		var row: Control = recipe_rows[i].get_parent()
+		row.visible = needed > 0
+		var available: int = maxi(0,source[i]-(Model.REPAIR_COPPER if worker == 0 and i == 0 else 0))
+		recipe_rows[i].text = "%s  %d / %d%s" % [Model.MATERIALS[i],available,needed,"   Ready" if available >= needed else "   Missing %d" % (needed-available)]
+		recipe_rows[i].modulate = Color("#b6edd2") if available >= needed else Color("#ffb2a5")
+	var blocker: String = model.fabrication_blocker(kind,worker)
+	craft_hint.text = "Materials reserved now; output stays at this factory." if blocker.is_empty() else blocker
+	craft_button.disabled = not blocker.is_empty()
+	craft_button.text = "Craft 1 × %s" % Items.NAMES[kind]
+	socket_preview = _socket()
+	var plan: Dictionary = model.installation_preview(kind,selected,false,socket_preview)
+	var swap: Dictionary = model.installation_preview(kind,selected,true)
+	selection_card.text = "Select an anchor chip on the circuit." if selected < 0 or selected >= model.nodes.size() else "Anchor #%d · %s" % [selected,Items.NAMES.get(model.nodes[selected].kind,"Core")]
+	site_button.disabled = socket_preview == null
+	site_button.text = "Socket %s · change" % str(socket_preview) if socket_preview != null else "No empty adjacent socket"
+	place_hint.text = "%d Bits + one part · %d work units · source #%d" % [cost[0],plan.total,plan.source] if plan.reason.is_empty() else "%d Bits + one part · %s" % [cost[0],plan.reason]
+	replace_hint.text = "%d Bits + one part · %d work units" % [cost[0],swap.total] if swap.reason.is_empty() else swap.reason
+	place_button.disabled = not plan.reason.is_empty()
+	replace_button.disabled = not swap.reason.is_empty()
+	region_controls.visible = model.hub_stock.has(selected)
+	var supply_reason: String = model.supply_blocker(kind,selected)
+	supply_hint.text = "Reserve one recipe from core; shipment needs power." if supply_reason.is_empty() else supply_reason
+	supply_button.disabled = not supply_reason.is_empty()
+	return_raw_button.disabled = not model._live_hub(selected) or model._stock_count(model.hub_stock.get(selected,[])) == 0 or model.jobs.size() >= Model.MAX_JOBS
+	return_part_button.disabled = not model._live_hub(selected) or model.hub_parts.get(selected,{}).get(kind,0) == 0 or model.jobs.size() >= Model.MAX_JOBS
+	auto_button.text = "Stop auto stock" if model.hub_auto.has(selected) else "Auto stock this blueprint"
+	auto_button.disabled = not model.hub_stock.has(selected) or (not model.hub_auto.has(selected) and (not model._live_hub(selected) or not model.blueprint_unlocked(kind)))
+	queue_label.text = "%d / %d orders · %d worker lanes" % [model.jobs.size(),Model.MAX_JOBS,model.active_workers()]
+	workshop_nav[2].text = "Orders %d" % model.jobs.size()
+	for i in range(order_cards.size()):
+		var card: Dictionary = order_cards[i]
+		card.panel.visible = i < model.jobs.size()
+		card.job = null
+		if i >= model.jobs.size():
+			continue
+		var job: Dictionary = model.jobs[i]
+		card.job = job
+		var mode: String = {"fabricate":"Craft","place":"Install","replace":"Replace","supply":"Supply","return":"Return materials","return_part":"Return part"}.get(job.mode,job.mode)
+		card.name.text = "%s · %s" % [mode,Items.NAMES.get(job.kind,job.kind)]
+		card.progress.max_value = job.total
+		card.progress.value = job.done
+		var lane: String = "Waiting for earlier order" if model.first_worker_job(job.worker) != i else ("Needs power / repair" if model.nodes[job.worker].health <= 0.0 or model.nodes[job.worker].energy < Model.BUILD_ENERGY or model.nodes[job.worker].isolated else "Active lane")
+		card.info.text = "#%d · %s\n%d / %d work · %d%%" % [job.worker,lane,job.done,job.total,int(100.0*job.done/job.total)]
+		card.cancel.tooltip_text = "Unstarted craft refunds materials; started craft is scrapped. Installation returns the part; Bits refunded only before work starts."
+	cancel_button.disabled = model.jobs.is_empty()
+	cancel_worker_button.disabled = model.first_worker_job(selected) < 0
+
+func _refresh_stock() -> void:
+	var local: bool = stock_hub_view and model.hub_stock.has(selected)
+	var materials: Array = model.hub_stock[selected] if local else model.stock
+	var parts: Dictionary = model.hub_parts[selected] if local else model.inventory
+	stock_location.text = "Regional hub #%d" % selected if local else "Central inventory"
+	stock_switch.visible = model.hub_stock.has(selected)
+	stock_switch.text = "View core inventory" if local else "View selected hub"
+	stock_summary.text = "%d / %d raw committed · %d / %d parts committed" % [model.hub_committed(selected),Model.HUB_CAPACITY,model.hub_parts_committed(selected),Model.HUB_PART_CAPACITY] if local else "%d Bits · %d raw units · %d finished parts\n%d Cu and %d Bits reserved for repairs" % [model.bits,model._stock_count(materials),model._part_count(parts),Model.REPAIR_COPPER,Model.REPAIR_BITS]
+	for i in range(stock_materials.size()):
+		stock_materials[i].text = "%s\n%d" % [Model.MATERIALS[i],materials[i]]
+	for key in stock_parts:
+		var button: Button = stock_parts[key]
+		button.text = "%s\n%d here · %d total" % [Items.NAMES[key],parts.get(key,0),model.total_parts(key)]
 
 func _install_input_actions() -> void:
 	var actions: Array = ["circuit_left","circuit_right","circuit_up","circuit_down","circuit_zoom_in","circuit_zoom_out"]
@@ -256,6 +551,7 @@ func _make_theme() -> Theme:
 	theme.set_color("font_disabled_color","Button",Color("#78868c"))
 	theme.set_constant("separation","VBoxContainer",8)
 	theme.set_constant("separation","HBoxContainer",5)
+	theme.set_font_size("font_size","TabContainer",14)
 	return theme
 
 func _page(page_name: String) -> VBoxContainer:
@@ -396,7 +692,7 @@ func _toggle_power_plan() -> void:
 func _toggle_hub_auto() -> void:
 	if not _at_boundary():
 		return
-	var kind: String = blueprint_picker.get_item_metadata(blueprint_picker.selected)
+	var kind: String = chosen_kind
 	var enable: bool = not model.hub_auto.has(selected)
 	if model.set_hub_auto(selected,kind if enable else ""):
 		status.text = "Auto stock: %s (target 2)" % kind if enable else "Auto stock disabled; existing jobs retained"
@@ -406,24 +702,32 @@ func _toggle_hub_auto() -> void:
 func _return_hub(part: bool) -> void:
 	if not _at_boundary():
 		return
-	var kind: String = blueprint_picker.get_item_metadata(blueprint_picker.selected)
+	var kind: String = chosen_kind
 	var ok: bool = model.queue_return_part(kind,selected) if part else model.queue_return(selected)
 	status.text = "Return shipment queued" if ok else "Select a stocked hub; check queue"
 
 func _supply_hub() -> void:
 	if not _at_boundary():
 		return
-	var kind: String = blueprint_picker.get_item_metadata(blueprint_picker.selected)
-	var ok: bool = model.queue_supply(kind,selected)
-	status.text = "Recipe materials in transit" if ok else "Select a supply hub; check stock, capacity and queue"
+	var kind: String = chosen_kind
+	var reason: String = model.supply_blocker(kind,selected)
+	var ok: bool = reason.is_empty() and model.queue_supply(kind,selected)
+	status.text = "Recipe materials in transit" if ok else reason
 
 func _fabrication_request(mode: String) -> void:
 	if not _at_boundary():
 		return
-	var kind: String = blueprint_picker.get_item_metadata(blueprint_picker.selected)
-	var worker: int = selected if model.hub_stock.has(selected) else 0
-	var ok: bool = model.queue_fabrication(kind,worker) if mode == "fabricate" else model.queue_install(kind,selected,mode == "replace")
-	status.text = "Job queued" if ok else "Cannot queue: check resources, blueprint, selection and compatibility"
+	var kind: String = chosen_kind
+	var worker: int = _craft_worker()
+	var site = socket_preview if mode == "place" else null
+	var reason: String = model.fabrication_blocker(kind,worker) if mode == "fabricate" else model.installation_preview(kind,selected,mode == "replace",site).reason
+	if not reason.is_empty():
+		status.text = reason
+		return
+	var ok: bool = model.queue_fabrication(kind,worker) if mode == "fabricate" else model.queue_install(kind,selected,mode == "replace",site)
+	status.text = "%s queued · see Orders" % Items.NAMES[kind] if ok else "Order changed; review requirements"
+	if ok:
+		_show_workshop(2)
 
 func _toggle_mutation() -> void:
 	if _at_boundary():
@@ -610,47 +914,11 @@ func _refresh() -> void:
 	mutation_button.text = "Variation on" if model.mutation_enabled else "Variation off"
 	care_button.text = "Adaptive care on" if model.adaptive_care else "Adaptive care off"
 	sharing_button.text = "Peer learning on" if model.sharing_enabled else "Peer learning off"
-	for i in range(blueprint_picker.item_count):
-		var kind: String = blueprint_picker.get_item_metadata(i)
-		blueprint_picker.set_item_disabled(i,not model.blueprint_unlocked(kind))
-	var chosen: String = blueprint_picker.get_item_metadata(blueprint_picker.selected)
-	var cost: Array = Model.COST[chosen]
-	var ingredients: PackedStringArray = []
-	for i in range(cost.size()-1):
-		if cost[i+1] > 0:
-			ingredients.append("%s %d" % [Model.SYMBOLS[i],cost[i+1]])
-	inventory_label.text = "Parts: %d total / %d core | %d Bits\nCraft: %s" % [model.total_parts(chosen),model.inventory.get(chosen,0),cost[0],"  ".join(ingredients)]
-	queue_label.text = "Queue %d/%d | %d worker lanes" % [model.jobs.size(),Model.MAX_JOBS,model.active_workers()]
-	if not model.jobs.is_empty():
-		var shown: int = 0
-		for i in range(model.jobs.size()):
-			var job: Dictionary = model.jobs[i]
-			if model.first_worker_job(job.worker) != i:
-				continue
-			if shown >= 3:
-				break
-			queue_label.text += "\n#%d %s %s: %d/%d" % [job.worker,job.mode,job.kind,job.done,job.total]
-			if job.mode in ["place","replace"]:
-				queue_label.text += " from #%d" % job.source
-			shown += 1
-		var hidden: int = model.active_workers()-shown
-		if hidden > 0:
-			queue_label.text += "\n+%d other lanes" % hidden
-		var selected_job: int = model.first_worker_job(selected)
-		if selected_job >= 0:
-			var job: Dictionary = model.jobs[selected_job]
-			queue_label.text += "\nSelected #%d: %s %d/%d" % [selected,job.mode,job.done,job.total]
-	craft_button.text = "Fabricate here" if model.hub_stock.has(selected) else "Fabricate at core"
-	craft_button.disabled = not model.blueprint_unlocked(chosen) or model.jobs.size() >= Model.MAX_JOBS
-	supply_button.disabled = not model._live_hub(selected) or not model.blueprint_unlocked(chosen) or model.jobs.size() >= Model.MAX_JOBS
-	return_raw_button.disabled = not model._live_hub(selected) or model._stock_count(model.hub_stock.get(selected,[])) == 0 or model.jobs.size() >= Model.MAX_JOBS
-	return_part_button.disabled = not model._live_hub(selected) or model.hub_parts.get(selected,{}).get(chosen,0) == 0 or model.jobs.size() >= Model.MAX_JOBS
-	place_button.disabled = selected < 0 or model.total_parts(chosen) <= 0
-	replace_button.disabled = selected <= 0 or model.total_parts(chosen) <= 0
-	cancel_button.disabled = model.jobs.is_empty()
-	cancel_worker_button.disabled = model.first_worker_job(selected) < 0
-	auto_button.text = "Stop auto stock" if model.hub_auto.has(selected) else "Auto stock selected"
-	auto_button.disabled = not model.hub_stock.has(selected) or (not model.hub_auto.has(selected) and (not model._live_hub(selected) or not model.blueprint_unlocked(chosen)))
+	var chosen: String = chosen_kind
+	if tabs.current_tab == 1:
+		_refresh_workshop()
+	elif tabs.current_tab == 4:
+		_refresh_stock()
 	power_plan_button.text = "Stop regional power plan" if model.power_regions.has(selected) else "Plan regional power"
 	power_plan_button.disabled = selected < 0 or selected >= model.nodes.size() or model.nodes[selected].retired
 	recycle_button.disabled = not model.can_dismantle(selected)
@@ -758,6 +1026,11 @@ func _draw() -> void:
 				var colors = ["#cd8751","#a1b7f1","#c4cad4"]
 				var tint = Color(colors[vein[0]]) if vein[1] > 0 else Color("#354652")
 				draw_circle(point,5.0,tint)
+	if dock.visible and tabs.current_tab == 1 and workshop_mode == 1 and socket_preview != null:
+		var ghost: Vector2 = Vector2(socket_preview)*CELL
+		var anchor: Vector2 = Vector2(model.nodes[selected].pos)*CELL if selected >= 0 and selected < model.nodes.size() else ghost
+		draw_line(anchor,ghost,Color("#78d8bc"),1.5,true)
+		draw_rect(Rect2(ghost-Vector2.ONE*12.0,Vector2.ONE*24.0),Color("#78d8bc"),false,2.0)
 	for job in model.jobs:
 		if job.mode == "place":
 			var marker: Vector2 = Vector2(job.pos)*CELL

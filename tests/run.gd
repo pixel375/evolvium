@@ -1141,6 +1141,22 @@ func _initialize() -> void:
 			pass
 	check(comms_sliced.snapshot() == comms_sync.snapshot() and comms_sliced.signals_ok == comms_sync.signals_ok,"Addressed signal delivery preserves exact sliced replay")
 	print("Signal benchmark: acknowledged=",comms_sync.signals_ok," failed=",comms_sync.signals_failed)
+	# Order preview and mutation agree; preview never reserves resources.
+	var workshop = Model.new(12)
+	var workshop_before: Dictionary = workshop.snapshot()
+	check(workshop.fabrication_blocker("processor").is_empty(),"Available recipe preview")
+	check(not workshop.fabrication_blocker("battery").is_empty(),"Missing advanced ingredients explained")
+	check(workshop.snapshot() == workshop_before,"Fabrication preview is read-only")
+	check(workshop.queue_fabrication("processor"),"Available preview queues")
+	check(workshop.cancel_job(0),"Unstarted crafting refunds")
+	workshop.inventory["processor"] = 1
+	var explicit_site: Vector2i = Vector2i.UP
+	var plan: Dictionary = workshop.installation_preview("processor",0,false,explicit_site)
+	check(plan.reason.is_empty() and plan.pos == explicit_site and plan.source == 0,"Explicit installation preview identifies source and site")
+	check(not workshop.installation_preview("processor",0,false,Vector2i(4,4)).reason.is_empty(),"Remote socket rejected")
+	check(workshop.queue_install("processor",0,false,explicit_site) and workshop.jobs[0].pos == explicit_site,"Installation commits chosen socket")
+	check(not workshop.installation_preview("processor",0,false,explicit_site).reason.is_empty(),"Reserved socket cannot be double booked")
+	check(workshop.cancel_job(0) and workshop.inventory["processor"] == 1,"Unstarted installation returns part")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

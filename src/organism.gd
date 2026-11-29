@@ -312,15 +312,45 @@ func queue_return_part(kind: String, hub: int) -> bool:
 static func _delivery_duration(pos: Vector2i) -> int:
 	return DELIVERY_BASE_TICKS + DELIVERY_TICKS_PER_CELL*(absi(pos.x)+absi(pos.y))
 
+# Read-only order previews are also the authoritative validation used
+# by actual reservations. No RNG, resource changes or job creation.
+func fabrication_blocker(kind: String, worker: int = 0) -> String:
+	if not blueprint_unlocked(kind):
+		return "Blueprint not unlocked"
+	if jobs.size() >= MAX_JOBS:
+		return "Order queue is full"
+	if worker != 0 and not _live_hub(worker):
+		return "Select a functioning supply hub"
+	var cost: Array = COST[kind]
+	var source: Array = stock if worker == 0 else hub_stock[worker]
+	if worker != 0 and hub_parts_committed(worker) >= HUB_PART_CAPACITY:
+		return "Hub finished-part storage is full"
+	for i in range(cost.size()-1):
+		var available: int = maxi(0,source[i]-(REPAIR_COPPER if worker == 0 and i == 0 else 0))
+		if available < cost[i+1]:
+			return "Need %d more %s%s" % [cost[i+1]-available,MATERIALS[i]," (repair reserve protected)" if i == 0 and worker == 0 else ""]
+	return ""
+
+func supply_blocker(kind: String, hub: int) -> String:
+	if not blueprint_unlocked(kind):
+		return "Blueprint not unlocked"
+	if jobs.size() >= MAX_JOBS:
+		return "Order queue is full"
+	if not _live_hub(hub):
+		return "Select a functioning supply hub"
+	var cost: Array = COST[kind]
+	if hub_committed(hub)+_material_count(cost) > HUB_CAPACITY:
+		return "Hub material storage is full"
+	for i in range(cost.size()-1):
+		var available: int = maxi(0,stock[i]-(REPAIR_COPPER if i == 0 else 0))
+		if available < cost[i+1]:
+			return "Core needs %d more %s" % [cost[i+1]-available,MATERIALS[i]]
+	return ""
+
 func queue_supply(kind: String, hub: int) -> bool:
-	if jobs.size() >= MAX_JOBS or not blueprint_unlocked(kind) or not _live_hub(hub):
+	if not supply_blocker(kind,hub).is_empty():
 		return false
 	var cost: Array = COST[kind]
-	if hub_committed(hub)+_material_count(cost) > HUB_CAPACITY or stock[0] < cost[1]+REPAIR_COPPER:
-		return false
-	for i in range(cost.size()-1):
-		if stock[i] < cost[i+1]:
-			return false
 	for i in range(cost.size()-1):
 		stock[i] -= cost[i+1]
 	var pos: Vector2i = nodes[hub].pos
@@ -329,17 +359,10 @@ func queue_supply(kind: String, hub: int) -> bool:
 	return true
 
 func queue_fabrication(kind: String, worker: int = 0) -> bool:
-	if jobs.size() >= MAX_JOBS or not blueprint_unlocked(kind) or (worker != 0 and not _live_hub(worker)):
+	if not fabrication_blocker(kind,worker).is_empty():
 		return false
 	var cost: Array = COST[kind]
 	var source: Array = stock if worker == 0 else hub_stock[worker]
-	if worker != 0 and hub_parts_committed(worker) >= HUB_PART_CAPACITY:
-		return false
-	if worker == 0 and source[0] < cost[1] + REPAIR_COPPER:
-		return false
-	for i in range(cost.size()-1):
-		if source[i] < cost[i+1]:
-			return false
 	for i in range(cost.size()-1):
 		source[i] -= cost[i+1]
 	jobs.append({"mode":"fabricate","kind":kind,"worker":worker,"source":worker,"target":-1,"pos":nodes[worker].pos,"done":0,"total":FABRICATE_TICKS})
@@ -350,36 +373,57 @@ static func _install_duration(pos: Vector2i, origin: Vector2i = Vector2i.ZERO) -
 	var delta: Vector2i = pos-origin
 	return INSTALL_TICKS + DISTANCE_TICKS * (absi(delta.x) + absi(delta.y))
 
-func queue_install(kind: String, selected: int, replace_part: bool = false) -> bool:
-	if jobs.size() >= MAX_JOBS or not blueprint_unlocked(kind):
-		return false
-	if selected < 0 or selected >= nodes.size() or nodes[selected].retired or bits < COST[kind][0] + REPAIR_BITS:
-		return false
+func installation_preview(kind: String, selected: int, replace_part: bool = false, requested_site: Variant = null) -> Dictionary:
+	var result: Dictionary = {"reason":"","pos":null,"source":-1,"worker":selected,"target":-1,"total":0}
+	if not blueprint_unlocked(kind):
+		result.reason = "Blueprint not unlocked"
+		return result
+	if selected < 0 or selected >= nodes.size() or nodes[selected].retired:
+		result.reason = "Select a component on the circuit"
+		return result
 	var worker: int = selected
-	var target: int = -1
-	var pos: Vector2i
 	if replace_part:
-		# Only processor variants share a compatible socket in this first pass.
 		if selected == 0 or not is_processor(nodes[selected].kind) or not is_processor(kind) or nodes[selected].kind == kind:
-			return false
+			result.reason = "Only different processor models can be swapped"
+			return result
 		for job in jobs:
 			if job.mode == "replace" and job.target == selected:
-				return false
-		target = selected
+				result.reason = "Replacement already queued"
+				return result
+		result.target = selected
 		worker = nodes[selected].parent
-		pos = nodes[selected].pos
+		result.pos = nodes[selected].pos
 	else:
-		var candidate = free_neighbor(selected)
-		if candidate == null:
-			return false
-		pos = candidate
-	var source: int = nearest_part_source(kind,pos)
-	if source < 0:
+		if nodes[selected].health <= 0.0:
+			result.reason = "Select a functioning installation anchor"
+			return result
+		var candidate = free_neighbor(selected) if requested_site == null else requested_site
+		if not candidate is Vector2i or (candidate-nodes[selected].pos).length_squared() != 1 or occupied.has(candidate) or _reserved_position(candidate):
+			result.reason = "Choose an empty adjacent socket"
+			return result
+		result.pos = candidate
+	result.worker = worker
+	var source: int = nearest_part_source(kind,result.pos)
+	result.source = source
+	if source >= 0:
+		result.total = _install_duration(result.pos,nodes[source].pos)
+	if jobs.size() >= MAX_JOBS:
+		result.reason = "Order queue is full"
+	elif source < 0:
+		result.reason = "Craft a finished part first"
+	elif bits < COST[kind][0]+REPAIR_BITS:
+		result.reason = "Need %d more spendable Bits (repair reserve protected)" % (COST[kind][0]+REPAIR_BITS-bits)
+	return result
+
+func queue_install(kind: String, selected: int, replace_part: bool = false, requested_site: Variant = null) -> bool:
+	var plan: Dictionary = installation_preview(kind,selected,replace_part,requested_site)
+	if not plan.reason.is_empty():
 		return false
+	var source: int = plan.source
 	var parts: Dictionary = _parts_at(source)
 	parts[kind] -= 1
 	bits -= COST[kind][0]
-	jobs.append({"mode":"replace" if replace_part else "place","kind":kind,"worker":worker,"source":source,"target":target,"pos":pos,"done":0,"total":_install_duration(pos,nodes[source].pos)})
+	jobs.append({"mode":"replace" if replace_part else "place","kind":kind,"worker":plan.worker,"source":source,"target":plan.target,"pos":plan.pos,"done":0,"total":plan.total})
 	_log("Queued %s: %s" % [jobs.back().mode,kind])
 	return true
 
