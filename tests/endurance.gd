@@ -11,7 +11,9 @@ func _run() -> void:
 	var sim = Model.new(2026)
 	if "--no-growth-learning" in OS.get_cmdline_user_args():
 		sim.growth_learning_enabled = false
-	print("Endurance construction learning=",sim.growth_learning_enabled," growth mode=",Model.GROWTH_MODES[sim.growth_mode])
+	if "--equal-power" in OS.get_cmdline_user_args():
+		sim.demand_power_enabled = false
+	print("Endurance construction learning=",sim.growth_learning_enabled," growth mode=",Model.GROWTH_MODES[sim.growth_mode]," demand power=",sim.demand_power_enabled)
 	var start: int = Time.get_ticks_usec()
 	for i in range(target):
 		sim.step()

@@ -1,7 +1,8 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 23
+const VERSION = 24
+const POWER_EQUAL_FRACTION = 0.5
 const GROWTH_MODES = ["Balanced","Expansion","Conserve","Manual"]
 const GROWTH_CADENCE = [6,3,12,0]
 const GROWTH_RESERVE = [4,0,12,0]
@@ -149,6 +150,10 @@ var reroutes: int = 0
 # Reusable transient work buffers; excluded from saves.
 var child_counts = PackedInt32Array()
 var child_supply = PackedFloat64Array()
+var first_child = PackedInt32Array()
+var next_child = PackedInt32Array()
+var order_workers: Dictionary = {}
+var demand_power_enabled: bool = true
 var cooling_buffer = PackedFloat64Array()
 var extractor_total: int = 0
 var copper_drought: int = 0
@@ -192,7 +197,7 @@ func _add(pos: Vector2i, parent: int, kind: String) -> void:
 		"heat": 20.0, "energy": 0.0, "born": tick, "work": 0, "charge": 0.0,
 		"tasks": [0, 0], "completed": [0, 0], "policy": [0.0,0.0,0.0,0.0,0.0,0.0],
 		"trials": [0,0,0,0,0,0], "action": 1, "retired": false,
-		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0,0], "security_active": false, "phenotype":0, "care_ticks":0, "care_memory":[0.0,0.0,0.0], "peer_mask":0, "signal_ok":0, "signal_failed":0, "signal_last_target":-1, "signal_last_tick":-1})
+		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0,0], "security_active": false, "cooling_active":false, "phenotype":0, "care_ticks":0, "care_memory":[0.0,0.0,0.0], "peer_mask":0, "signal_ok":0, "signal_failed":0, "signal_last_target":-1, "signal_last_tick":-1})
 	# Inherit estimates, never the parent’s observation counts or completed work.
 	if parent >= 0 and is_processor(kind) and is_processor(nodes[parent].kind):
 		for i in range(6):
@@ -1106,6 +1111,13 @@ func _power_begin(adaptive: bool, allow_research: bool, allow_prospect: bool) ->
 	child_counts.fill(0)
 	child_supply.resize(count)
 	child_supply.fill(0.0)
+	first_child.resize(count)
+	first_child.fill(-1)
+	next_child.resize(count)
+	next_child.fill(-1)
+	order_workers.clear()
+	for job in jobs:
+		order_workers[job.worker] = true
 	cooling_buffer.resize(count)
 	cooling_buffer.fill(0.0)
 	growth_outgoing.resize(count)
@@ -1115,6 +1127,44 @@ func _power_begin(adaptive: bool, allow_research: bool, allow_prospect: bool) ->
 	power_phase = 1
 
 # Return true only after every component has finished this power tick.
+# A bounded local demand estimate, not a full network optimizer.
+# All live children retain half of their equal share; the other half
+# reflects queued work, downstream branches and specialized operations.
+func _power_weight(id: int) -> float:
+	var n: Dictionary = nodes[id]
+	var weight: float = 1.0+minf(1.5,float(child_counts[id])*0.5)
+	if n.isolated:
+		return 1.5 if n.infection > 0 else 1.0
+	if is_processor(n.kind) and n.tasks[0]+n.tasks[1] > 0:
+		weight += 0.75
+	if order_workers.has(id):
+		weight += 1.0
+	if n.kind == "cooler" and nodes[n.parent].heat >= 38.0:
+		weight += 0.75
+	if n.kind == "collector" or (n.kind == "generator" and generator_output(n.pos) > 0.0):
+		weight *= 0.65
+	return maxf(0.5,weight)
+
+func _distribute_power(id: int, delivered: float) -> void:
+	var count: int = child_counts[id]
+	if count == 0:
+		return
+	var child: int = first_child[id]
+	var equal: float = delivered/float(count)
+	if count == 1 or not demand_power_enabled or nodes[id].kind == "regulator":
+		while child >= 0:
+			child_supply[child] = equal
+			child = next_child[child]
+		return
+	var total_weight: float = 0.0
+	while child >= 0:
+		total_weight += _power_weight(child)
+		child = next_child[child]
+	child = first_child[id]
+	while child >= 0:
+		child_supply[child] = equal*POWER_EQUAL_FRACTION+delivered*(1.0-POWER_EQUAL_FRACTION)*_power_weight(child)/total_weight
+		child = next_child[child]
+
 func _power_advance(limit: int) -> bool:
 	if power_phase == 0:
 		return true
@@ -1135,7 +1185,9 @@ func _power_advance(limit: int) -> bool:
 			if n.retired or n.health <= 0.0 or n.parent < 0:
 				continue
 			child_counts[n.parent] += 1
-			if n.kind == "cooler" and n.energy >= 0.65:
+			next_child[i] = first_child[n.parent]
+			first_child[n.parent] = i
+			if n.kind == "cooler" and n.cooling_active:
 				cooling_buffer[n.parent] += 1.5
 		power_cursor = stop
 		if power_cursor >= nodes.size():
@@ -1145,13 +1197,14 @@ func _power_advance(limit: int) -> bool:
 	for i in range(power_cursor,stop):
 		var n: Dictionary = nodes[i]
 		n.security_active = false
+		n.cooling_active = false
 		var tracked: bool = growth_trials.has(i) and growth_trials[i].kind == n.kind
 		if tracked:
 			growth_trials[i].observed_ticks += 1
 		if n.retired:
 			continue
 		var id: int = n.id
-		var supplied: float = child_supply[n.parent] if id > 0 and n.health > 0.0 else 0.0
+		var supplied: float = child_supply[id] if id > 0 and n.health > 0.0 else 0.0
 		if n.health <= 0.0:
 			n.energy = 0.0
 			power.lost += supplied + n.charge
@@ -1214,9 +1267,10 @@ func _power_advance(limit: int) -> bool:
 			n.security_active = true
 		# Cooling effect is applied to the parent on the following tick,
 		# only when the cooler had enough incoming energy to pay its cost.
-		if n.kind == "cooler" and remaining >= 0.5:
+		if n.kind == "cooler" and not n.isolated and remaining >= 0.5:
 			remaining -= 0.5
 			used += 0.5
+			n.cooling_active = true
 			cooled = n.parent >= 0 and nodes[n.parent].heat >= 38.0
 		if n.kind == "resistor":
 			loss = remaining * 0.35
@@ -1295,19 +1349,14 @@ func _power_advance(limit: int) -> bool:
 			remaining -= share_cost
 			used += share_cost
 		growth_outgoing[id] = remaining
-		var link_loss: float = 0.0
-		if child_counts[id] > 0:
-			var sent: float = remaining
-			var efficiency: float = LINK_EFFICIENCY
-			if n.kind == "regulator":
-				sent = minf(remaining,REGULATOR_LIMIT*float(child_counts[id]))
-				efficiency = REGULATOR_EFFICIENCY
-				power.unused += remaining-sent
-			var share: float = sent / float(child_counts[id])
-			child_supply[id] = share * efficiency
-			link_loss = sent * (1.0 - efficiency)
-		else:
-			power.unused += remaining
+		var sent: float = remaining if child_counts[id] > 0 else 0.0
+		var efficiency: float = LINK_EFFICIENCY
+		if n.kind == "regulator":
+			sent = minf(sent,REGULATOR_LIMIT*float(child_counts[id]))
+			efficiency = REGULATOR_EFFICIENCY
+		_distribute_power(id,sent*efficiency)
+		var link_loss: float = sent*(1.0-efficiency)
+		power.unused += remaining-sent
 		power.used += used
 		power.lost += loss + link_loss
 		# Heat is driven by local consumption, transmission loss and generation.
@@ -1322,8 +1371,9 @@ func _power_advance(limit: int) -> bool:
 			if n.health == 0.0:
 				_clear_infection(n,false)
 				n.security_active = false
+				n.cooling_active = false
 				_log("Component #%d failed" % id)
-		if tracked and _deployment_active(n.kind,completed,mined,generated,child_supply[id]*float(child_counts[id]),before_charge,n.charge,cooled,n.security_active,build_cost,loss):
+		if tracked and _deployment_active(n.kind,completed,mined,generated,sent*efficiency,before_charge,n.charge,cooled,n.security_active,build_cost,loss):
 			growth_trials[id].active_ticks += 1
 		power.stored_after += n.charge
 	power_cursor = stop
@@ -1845,6 +1895,7 @@ func dismantle(id: int) -> bool:
 	var discarded: float = n.charge
 	_clear_infection(n,false)
 	n.security_active = false
+	n.cooling_active = false
 	n.retired = true
 	n.health = 0.0
 	n.energy = 0.0
@@ -1866,6 +1917,7 @@ func damage(id: int) -> void:
 	if id > 0 and id < nodes.size() and not nodes[id].retired and nodes[id].health > 0.0:
 		_clear_infection(nodes[id],false)
 		nodes[id].security_active = false
+		nodes[id].cooling_active = false
 		nodes[id].health = 0.0
 		nodes[id].energy = 0.0
 		_log("Experiment: disabled #%d" % id)
@@ -1873,7 +1925,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision, "growth_trials":growth_trials.duplicate(true), "growth_experience":growth_experience.duplicate(true), "growth_learning_enabled":growth_learning_enabled,"growth_mode":growth_mode}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision, "growth_trials":growth_trials.duplicate(true), "growth_experience":growth_experience.duplicate(true), "growth_learning_enabled":growth_learning_enabled,"growth_mode":growth_mode,"demand_power_enabled":demand_power_enabled}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -1900,7 +1952,8 @@ func restore(data: Dictionary) -> bool:
 	var old_growth_learning: bool = old_signals or data.get("version") == 20
 	var old_activity: bool = old_growth_learning or data.get("version") == 21
 	var old_gameplay: bool = old_activity or data.get("version") == 22
-	if (not old_gameplay and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_distribution: bool = old_gameplay or data.get("version") == 23
+	if (not old_distribution and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -2015,6 +2068,10 @@ func restore(data: Dictionary) -> bool:
 				return false
 			n.immunity.append(0)
 			n.security_active = false
+		if old_distribution:
+			n.cooling_active = false
+		if not n.get("cooling_active") is bool or (n.cooling_active and (n.kind != "cooler" or n.retired or n.health <= 0.0)):
+			return false
 		if not n.get("security_active") is bool or (n.security_active and (n.kind != "security" or n.retired or n.health <= 0.0 or n.infection != 0)):
 			return false
 		for key in ["infection","infection_age","treatment"]:
@@ -2343,6 +2400,11 @@ func restore(data: Dictionary) -> bool:
 	var next_growth_experience: Dictionary = {}
 	var next_growth_learning_enabled: bool = false
 	var next_growth_mode: int = 0
+	var next_demand_power: bool = true
+	if not old_distribution:
+		if not data.get("demand_power_enabled") is bool:
+			return false
+		next_demand_power = data.demand_power_enabled
 	if not old_gameplay:
 		if not data.get("growth_mode") is int or data.growth_mode < 0 or data.growth_mode >= GROWTH_MODES.size():
 			return false
@@ -2422,6 +2484,10 @@ func restore(data: Dictionary) -> bool:
 	growth_experience = next_growth_experience
 	growth_learning_enabled = next_growth_learning_enabled
 	growth_mode = next_growth_mode
+	demand_power_enabled = next_demand_power
+	first_child.clear()
+	next_child.clear()
+	order_workers.clear()
 	growth_outgoing.clear()
 	signal_pending.clear()
 	signals_ok = next_signals_ok

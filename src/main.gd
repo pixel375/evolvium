@@ -47,6 +47,7 @@ var mutation_button: Button
 var care_button: Button
 var sharing_button: Button
 var growth_learning_button: Button
+var demand_power_button: Button
 var slot_picker: Choice
 var active_slot: int = 0
 var allow_autosave: bool = true
@@ -333,6 +334,7 @@ func _ready() -> void:
 	care_button = _button(lab,"Adaptive care off",_toggle_care)
 	sharing_button = _button(lab,"Peer learning off",_toggle_sharing)
 	growth_learning_button = _button(lab,"Construction learning on",_toggle_growth_learning)
+	demand_power_button = _button(lab,"Power sharing: demand",_toggle_power_distribution)
 	_label(lab).text = "Clone Main before destructive experiments. Select a chip in the circuit first."
 	var data = _page("Data")
 	_section(data,"RECENT GROWTH")
@@ -1138,6 +1140,11 @@ func _toggle_mutation() -> void:
 		model.mutation_enabled = not model.mutation_enabled
 		status.text = "Fictional variation enabled" if model.mutation_enabled else "New variation disabled; existing variants remain"
 
+func _toggle_power_distribution() -> void:
+	if _at_boundary():
+		model.demand_power_enabled = not model.demand_power_enabled
+		status.text = "Demand-weighted power sharing" if model.demand_power_enabled else "Equal power sharing"
+
 func _toggle_growth_learning() -> void:
 	if _at_boundary():
 		model.growth_learning_enabled = not model.growth_learning_enabled
@@ -1342,6 +1349,7 @@ func _refresh() -> void:
 	care_button.text = "Adaptive care on" if model.adaptive_care else "Adaptive care off"
 	sharing_button.text = "Peer learning on" if model.sharing_enabled else "Peer learning off"
 	growth_learning_button.text = "Experimental construction learning: on" if model.growth_learning_enabled else "Experimental construction learning: off"
+	demand_power_button.text = "Power sharing: demand" if model.demand_power_enabled else "Power sharing: equal"
 	var chosen: String = chosen_kind
 	overlay_legend.text = ["Teal: powered · dim: unpowered","Blue: cool · red: hot","Dark: low supply · gold: high supply","Red: damaged · green: healthy","Colored dots: mapped deposits · dim: exhausted","Red: infected · amber: isolated · green: immune"][overlay]
 	_refresh_maintenance()
@@ -1385,6 +1393,8 @@ func _refresh() -> void:
 			inspect.text += "\nStored %.2f / %.0f energy" % [n.charge,Model.storage_capacity(n.kind)]
 		elif n.kind == "regulator":
 			inspect.text += "\nOutput cap %.2f per link | %.0f%% transfer efficiency" % [Model.REGULATOR_LIMIT*Model.REGULATOR_EFFICIENCY,100.0*Model.REGULATOR_EFFICIENCY]
+		if n.kind == "cooler":
+			inspect.text += "\nCooling: %s" % ("paid / active" if n.cooling_active else "inactive")
 		if n.kind == "security":
 			inspect.text += "\nSecurity monitoring: %s" % ("active" if n.security_active else "inactive")
 		if n.infection > 0:

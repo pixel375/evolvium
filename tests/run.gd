@@ -1338,20 +1338,20 @@ func _initialize() -> void:
 		print("Growth mode comparison ",Model.GROWTH_MODES[mode],": nodes=",policy_world.occupied.size()," work=",policy_world.work_total," Cu=",policy_world.stock[0]," Bits=",policy_world.bits)
 	# Reserves and recovery must agree: Conserve must not get stuck
 	# above the old threshold with insufficient spendable copper.
-	var balance = Model.new(731)
-	balance.growth_mode = 2
-	balance.stock = [14,40,40,0,0,0,0]
-	check(balance.copper_target() == 20 and balance._needs_basic_materials(),"Conserve recovers above the old threshold")
-	check(not balance._can_autobuild("processor"),"Conserve still protects player reserve")
+	var reserve_balance = Model.new(731)
+	reserve_balance.growth_mode = 2
+	reserve_balance.stock = [14,40,40,0,0,0,0]
+	check(reserve_balance.copper_target() == 20 and reserve_balance._needs_basic_materials(),"Conserve recovers above the old threshold")
+	check(not reserve_balance._can_autobuild("processor"),"Conserve still protects player reserve")
 	for direction in Model.DIRECTIONS:
-		balance.deposits[direction] = [1,2]
-	balance.deposits[Vector2i.LEFT] = [0,2]
-	var balance_before: int = balance.stock[0]
-	check(balance._prospect(balance.nodes[0],false,true) and balance.stock[0] == balance_before+1,"Demand prospect selects needed copper despite plentiful alternatives")
-	check(balance._prospect(balance.nodes[0],false,true) and not balance._prospect(balance.nodes[0],false,true),"Do not mine plentiful silicon when needed vein exhausted")
-	balance.tick = 1
-	balance._finish_step(true)
-	check(balance.copper_drought == 1,"Policy-aware pressure accumulates")
+		reserve_balance.deposits[direction] = [1,2]
+	reserve_balance.deposits[Vector2i.LEFT] = [0,2]
+	var balance_before: int = reserve_balance.stock[0]
+	check(reserve_balance._prospect(reserve_balance.nodes[0],false,true) and reserve_balance.stock[0] == balance_before+1,"Demand prospect selects needed copper despite plentiful alternatives")
+	check(reserve_balance._prospect(reserve_balance.nodes[0],false,true) and not reserve_balance._prospect(reserve_balance.nodes[0],false,true),"Do not mine plentiful silicon when needed vein exhausted")
+	reserve_balance.tick = 1
+	reserve_balance._finish_step(true)
+	check(reserve_balance.copper_drought == 1,"Policy-aware pressure accumulates")
 	# The scarce worker can complete a paid order even when there is
 	# also enough queued computation to consume that power.
 	var priority = Model.new(732)
@@ -1362,17 +1362,58 @@ func _initialize() -> void:
 	check(is_equal_approx(priority._construction_energy(1,0.5),Model.BUILD_ENERGY) and priority.jobs[0].done == 1,"Paid construction can use a marginal power budget")
 	check(priority.cancel_job(0),"Priority fixture cleanup")
 	# Correctly identify inadequate supplies and avoid fake cooling.
-	var thermal = Model.new(733)
-	thermal.growth_mode = 1
-	thermal.stock = [40,40,40,40,40,40,40]
-	thermal.growth_outgoing.resize(1)
-	thermal.growth_outgoing[0] = 5.0
-	thermal.nodes[0].heat = 43.0
-	var cooler_plan: Dictionary = thermal._growth_candidate(thermal.nodes[0],Vector2i.RIGHT)
+	var thermal_growth = Model.new(733)
+	thermal_growth.growth_mode = 1
+	thermal_growth.stock = [40,40,40,40,40,40,40]
+	thermal_growth.growth_outgoing.resize(1)
+	thermal_growth.growth_outgoing[0] = 5.0
+	thermal_growth.nodes[0].heat = 43.0
+	var cooler_plan: Dictionary = thermal_growth._growth_candidate(thermal_growth.nodes[0],Vector2i.RIGHT)
 	check(not cooler_plan.is_empty() and cooler_plan.kind == "cooler","Hot parent selects actual cooling")
-	thermal._add(Vector2i.LEFT,0,"cooler")
-	check(thermal._growth_candidate(thermal.nodes[0],Vector2i.RIGHT).is_empty(),"Avoid redundant autonomous cooler")
-	check(thermal._minimum_growth_supply("processor") > Model.GROWTH_MIN_LINK and thermal._minimum_growth_supply("extractor") > Model.GROWTH_MIN_LINK,"Functional supply requirements exceed bare connection")
+	thermal_growth._add(Vector2i.LEFT,0,"cooler")
+	check(thermal_growth._growth_candidate(thermal_growth.nodes[0],Vector2i.RIGHT).is_empty(),"Avoid redundant autonomous cooler")
+	check(thermal_growth._minimum_growth_supply("processor") > Model.GROWTH_MIN_LINK and thermal_growth._minimum_growth_supply("extractor") > Model.GROWTH_MIN_LINK,"Functional supply requirements exceed bare connection")
+	# Weighted sharing conserves energy and prioritizes a real worker.
+	var distribution = Model.new(881)
+	distribution._add(Vector2i.RIGHT,0,"processor")
+	distribution._add(Vector2i.LEFT,0,"processor")
+	distribution.inventory["processor"] = 1
+	check(distribution.queue_install("processor",1,false,Vector2i(2,0)),"Demand distribution order fixture")
+	var equal_distribution = Model.new(0)
+	check(equal_distribution.restore(distribution.snapshot()),"Equal control starts from same state")
+	equal_distribution.demand_power_enabled = false
+	distribution.step(false)
+	equal_distribution.step(false)
+	check(distribution.nodes[1].energy > distribution.nodes[2].energy,"Queued worker receives larger share")
+	check(is_equal_approx(equal_distribution.nodes[1].energy,equal_distribution.nodes[2].energy),"Equal control splits sibling power")
+	check(distribution.nodes[2].energy >= equal_distribution.nodes[2].energy*Model.POWER_EQUAL_FRACTION,"Baseline sibling share protected")
+	var distribution_ledger: Dictionary = distribution.power
+	check(absf(distribution_ledger.generated+distribution_ledger.stored_before-distribution_ledger.used-distribution_ledger.lost-distribution_ledger.unused-distribution_ledger.stored_after)<0.00001,"Weighted distribution conserves energy")
+	check(restored.restore(equal_distribution.snapshot()) and not restored.demand_power_enabled,"Equal power setting persists")
+	var paid_cooling = Model.new(882)
+	paid_cooling._add(Vector2i.RIGHT,0,"cooler")
+	paid_cooling.tick = 1
+	paid_cooling._power_tick(false,false)
+	check(paid_cooling.nodes[1].cooling_active,"Cooling must actually pay energy")
+	var cooling_copy = Model.new(0)
+	check(cooling_copy.restore(paid_cooling.snapshot()) and cooling_copy.nodes[1].cooling_active,"Paid cooling restores for following tick")
+	paid_cooling.damage(1)
+	check(not paid_cooling.nodes[1].cooling_active,"Failed cooler cannot retain paid effect")
+	var old_v23 = cooling_copy.snapshot()
+	old_v23.version = 23
+	old_v23.erase("demand_power_enabled")
+	for component in old_v23.nodes:
+		component.erase("cooling_active")
+	check(restored.restore(old_v23) and not restored.nodes[1].cooling_active,"Legacy migration never invents paid cooling")
+	# Record matched multi-seed comparisons rather than assuming gains.
+	for energy_seed in [11,29,2026]:
+		var demand_world = Model.new(energy_seed)
+		var equal_world = Model.new(energy_seed)
+		equal_world.demand_power_enabled = false
+		for i in range(600):
+			demand_world.step()
+			equal_world.step()
+		print("Power comparison seed ",energy_seed,": demand nodes=",demand_world.occupied.size()," work=",demand_world.work_total," Cu=",demand_world.stock[0]," equal nodes=",equal_world.occupied.size()," work=",equal_world.work_total," Cu=",equal_world.stock[0])
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")
