@@ -428,7 +428,7 @@ func _initialize() -> void:
 	check(not restored.restore(bad_history),"Reject nonmonotonic history")
 	print("Growth diagnostic 2000 ticks: materials=",stress.stock," prospected=",stress.prospect_total," reroutes=",stress.reroutes)
 	# Synthetic fixed topologies isolate tick cost; not organic growth or render performance.
-	for size in [1000,10000]:
+	for size in [1000,10000,100000]:
 		var large = Model.new(57)
 		var width: int = 100
 		for i in range(1,size):
@@ -437,13 +437,40 @@ func _initialize() -> void:
 			var parent: int = i-1 if x > 0 else i-width
 			large._add(Vector2i(x,y),parent,"collector" if i%5 == 0 else "processor")
 		var clock: int = Time.get_ticks_usec()
-		for i in range(20):
+		var rounds: int = 3 if size == 100000 else 20
+		for i in range(rounds):
 			large.step(false)
 		var duration: int = Time.get_ticks_usec()-clock
 		check(large.occupied.size() == size,"Synthetic topology count")
 		var ledger_large: Dictionary = large.power
 		check(absf(ledger_large.generated+ledger_large.stored_before-ledger_large.used-ledger_large.lost-ledger_large.unused-ledger_large.stored_after)<0.001,"Large topology energy conserved")
-		print("Scale benchmark nodes=",size," ticks=20 elapsed_us=",duration," work=",large.work_total)
+		print("Scale benchmark nodes=",size," ticks=",rounds," elapsed_us=",duration," work=",large.work_total)
+	var digger = Model.new(14)
+	digger._add(Vector2i.RIGHT,0,"extractor")
+	digger.stock = [3,100,100,10,10,10,10]
+	for direction in Model.DIRECTIONS+Model.EXTRACTOR_RANGE:
+		digger.deposits[Vector2i.RIGHT+direction] = [0,0]
+	digger.deposits[Vector2i(3,0)] = [0,2]
+	check(not digger._prospect(digger.nodes[1]),"Ordinary prospect cannot reach distant vein")
+	check(digger._prospect(digger.nodes[1],true),"Extractor reaches distance two")
+	check(digger.stock[0] == 4 and digger.extractor_total == 1,"Extractor credits finite ore once")
+	check(digger._prospect(digger.nodes[1],true) and not digger._prospect(digger.nodes[1],true),"Extractor respects depletion")
+	check(restored.restore(digger.snapshot()) and restored.extractor_total == 2,"Extractor counter persists")
+	var v8 = route.snapshot()
+	v8.version = 8
+	v8.erase("extracted")
+	check(restored.restore(v8) and restored.extractor_total == 0,"v8 migration initializes extraction count")
+	var invalid_extraction = digger.snapshot()
+	invalid_extraction.extracted = invalid_extraction.prospected+1
+	check(not restored.restore(invalid_extraction),"Impossible extraction count rejected")
+	# Equal share check: a dead child must not consume any parent share.
+	var branch = Model.new(19)
+	branch._add(Vector2i.RIGHT,0,"processor")
+	branch._add(Vector2i.LEFT,0,"processor")
+	branch.damage(2)
+	branch._power_tick(false,false)
+	check(is_equal_approx(branch.nodes[1].energy,(Model.CORE_POWER-0.15-0.7-0.25)*Model.LINK_EFFICIENCY),"Single live child gets all remaining parent energy")
+	check(branch.nodes[2].energy == 0.0,"Dead child receives no power")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

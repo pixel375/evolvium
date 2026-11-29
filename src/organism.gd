@@ -1,7 +1,9 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 8
+const VERSION = 9
+const EXTRACTOR_ENERGY = 0.8
+const EXTRACTOR_RANGE = [Vector2i(2,0),Vector2i(-2,0),Vector2i(0,2),Vector2i(0,-2),Vector2i(1,1),Vector2i(1,-1),Vector2i(-1,1),Vector2i(-1,-1)]
 const PROSPECT_ENERGY = 0.45
 const REROUTE_BITS = 6
 const REROUTE_COPPER = 1
@@ -25,7 +27,7 @@ const ACTION_COST = [0.0, 0.7, 1.6]
 const ACTION_CAPACITY = [0, 1, 2]
 const ACTION_NAMES = ["idle", "efficient", "burst"]
 const DIRECTIONS = [Vector2i(1,0), Vector2i(0,1), Vector2i(-1,0), Vector2i(0,-1)]
-const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0], "collector": [24, 3, 2, 3], "processor_mk2": [28, 5, 4, 2], "cooler": [20, 2, 1, 1, 1, 2, 1, 1], "security": [24, 3, 3, 1, 0, 1, 1, 0]}
+const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0], "collector": [24, 3, 2, 3], "processor_mk2": [28, 5, 4, 2], "cooler": [20, 2, 1, 1, 1, 2, 1, 1], "security": [24, 3, 3, 1, 0, 1, 1, 0], "extractor": [30, 1, 3, 2, 2, 1, 0, 1]}
 const REPAIR_BITS = 12
 const REPAIR_COPPER = 2
 const CORE_POWER = 18.0
@@ -54,6 +56,11 @@ var outbreak: Dictionary = OUTBREAK_START.duplicate()
 var history: Array = []
 var prospect_total: int = 0
 var reroutes: int = 0
+# Reusable transient work buffers; excluded from saves.
+var child_counts = PackedInt32Array()
+var child_supply = PackedFloat64Array()
+var cooling_buffer = PackedFloat64Array()
+var extractor_total: int = 0
 # Diagnostics for the last completed power tick; not inputs to future ticks.
 var power: Dictionary = {"generated": 0.0, "stored_before": 0.0, "stored_after": 0.0, "used": 0.0, "lost": 0.0, "unused": 0.0}
 
@@ -232,10 +239,11 @@ func _surface_vein(pos: Vector2i) -> Array:
 # Adjacent exploration only; never generate extra material at exhausted sites.
 # Select an available vein of the scarcest basic material without using the
 # simulation RNG. This is a preliminary resource-aware prospecting heuristic.
-func _prospect(n: Dictionary) -> bool:
+func _prospect(n: Dictionary, extended: bool = false) -> bool:
 	var chosen: Variant = null
 	var best_stock: int = 2147483647
-	for direction in DIRECTIONS:
+	var directions: Array = DIRECTIONS + EXTRACTOR_RANGE if extended else DIRECTIONS
+	for direction in directions:
 		var pos: Vector2i = n.pos + direction
 		if occupied.has(pos) or _reserved_position(pos):
 			continue
@@ -251,6 +259,8 @@ func _prospect(n: Dictionary) -> bool:
 		return false
 	_mine(chosen)
 	prospect_total += 1
+	if extended:
+		extractor_total += 1
 	return true
 
 func _mine(pos: Vector2i) -> void:
@@ -283,19 +293,24 @@ func _action_cost(n: Dictionary, action: int) -> float:
 
 func _choose_action(n: Dictionary, remaining: float, adaptive: bool = true) -> int:
 	var context: int = 3 if n.heat >= 38.0 else 0
-	var feasible: Array[int] = [0]
 	var demand: int = n.tasks[0] + n.tasks[1]
-	for action in [1,2]:
-		if remaining >= _action_cost(n, action) and demand >= ACTION_CAPACITY[action]:
-			feasible.append(action)
+	var efficient: bool = remaining >= _action_cost(n,1) and demand >= 1
+	var burst: bool = remaining >= ACTION_COST[2] and demand >= 2
 	if n.kind == "core" or not adaptive:
-		return 1 if feasible.has(1) else 0
+		return 1 if efficient else 0
+	# Feasible action order and RNG consumption are unchanged.
 	if rng.randf() < 0.12:
-		return feasible[rng.randi_range(0, feasible.size()-1)]
-	var best: int = 1 if feasible.has(1) else 0
-	for action in feasible:
-		if n.policy[context+action] > n.policy[context+best]:
-			best = action
+		var index: int = rng.randi_range(0,int(efficient)+int(burst))
+		if index == 0:
+			return 0
+		return 1 if efficient and index == 1 else 2
+	var best: int = 1 if efficient else 0
+	if n.policy[context] > n.policy[context+best]:
+		best = 0
+	if efficient and n.policy[context+1] > n.policy[context+best]:
+		best = 1
+	if burst and n.policy[context+2] > n.policy[context+best]:
+		best = 2
 	return best
 
 func _learn(n: Dictionary, context: int, action: int, completed: int, cost: float, before_heat: float) -> void:
@@ -457,22 +472,21 @@ func _outbreak_finish() -> void:
 		_log("Outbreak ended: %d ticks, peak %d" % [outbreak.last_duration,outbreak.last_peak])
 
 func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prospect: bool = false) -> void:
-	var incoming: Array[float] = []
-	incoming.resize(nodes.size())
-	incoming.fill(0.0)
-	var cooling: Array[float] = []
-	cooling.resize(nodes.size())
-	cooling.fill(0.0)
+	# Each parent has a single equal share, so children can read it by
+	# parent ID instead of allocating and populating an array per component.
+	var count: int = nodes.size()
+	child_counts.resize(count)
+	child_counts.fill(0)
+	child_supply.resize(count)
+	child_supply.fill(0.0)
+	cooling_buffer.resize(count)
+	cooling_buffer.fill(0.0)
 	for n in nodes:
-		if n.kind == "cooler" and not n.retired and n.health > 0.0 and n.energy >= 0.65:
-			cooling[n.parent] += 1.5
-	var children: Array = []
-	children.resize(nodes.size())
-	for i in range(nodes.size()):
-		children[i] = []
-	for n in nodes:
-		if n.parent >= 0 and not n.retired and n.health > 0.0:
-			children[n.parent].append(n.id)
+		if n.retired or n.health <= 0.0 or n.parent < 0:
+			continue
+		child_counts[n.parent] += 1
+		if n.kind == "cooler" and n.energy >= 0.65:
+			cooling_buffer[n.parent] += 1.5
 	power = {"generated": 0.0, "stored_before": 0.0, "stored_after": 0.0, "used": 0.0, "lost": 0.0, "unused": 0.0}
 	for n in nodes:
 		power.stored_before += n.charge
@@ -481,7 +495,7 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prosp
 		if n.retired:
 			continue
 		var id: int = n.id
-		var supplied: float = incoming[id]
+		var supplied: float = child_supply[n.parent] if id > 0 and n.health > 0.0 else 0.0
 		if n.health <= 0.0:
 			n.energy = 0.0
 			power.lost += supplied + n.charge
@@ -535,7 +549,7 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prosp
 				var stored: float = minf(maxf(0.0, 8.0 - n.charge), (remaining - 2.0) * 0.2)
 				n.charge += stored
 				remaining -= stored
-			elif not children[id].is_empty():
+			elif child_counts[id] > 0:
 				var released: float = minf(n.charge, 2.0 - remaining)
 				n.charge -= released
 				remaining += released
@@ -543,7 +557,7 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prosp
 		var experimental: bool = false
 		var eligible: bool = false
 		if processing and not n.isolated:
-			_queue_tasks(n, children[id].size())
+			_queue_tasks(n, child_counts[id])
 			action = 0 if n.infection == 3 and tick % 2 == 0 else _choose_action(n, remaining, adaptive)
 			n.action = action
 			work_cost = _action_cost(n, action)
@@ -565,17 +579,18 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prosp
 			used += 0.25
 			_mine(n.pos)
 		if allow_prospect and not n.isolated and tick % 5 == 0 and remaining >= PROSPECT_ENERGY and (stock[0] <= 8 or stock[1] <= 3 or stock[2] <= 2):
-			if _prospect(n):
-				remaining -= PROSPECT_ENERGY
-				used += PROSPECT_ENERGY
+			var extended: bool = n.kind == "extractor" and remaining >= EXTRACTOR_ENERGY
+			if _prospect(n,extended):
+				var prospect_cost: float = EXTRACTOR_ENERGY if extended else PROSPECT_ENERGY
+				remaining -= prospect_cost
+				used += prospect_cost
 		var build_cost: float = 0.0 if n.isolated else _construction_energy(id,remaining)
 		remaining -= build_cost
 		used += build_cost
 		var link_loss: float = 0.0
-		if not children[id].is_empty():
-			var share: float = remaining / float(children[id].size())
-			for child in children[id]:
-				incoming[child] = share * LINK_EFFICIENCY
+		if child_counts[id] > 0:
+			var share: float = remaining / float(child_counts[id])
+			child_supply[id] = share * LINK_EFFICIENCY
 			link_loss = remaining * (1.0 - LINK_EFFICIENCY)
 		else:
 			power.unused += remaining
@@ -583,7 +598,7 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prosp
 		power.lost += loss + link_loss
 		# Heat is driven by local consumption, transmission loss and generation.
 		var retention: float = 0.70 if id == 0 else 0.86
-		n.heat = maxf(20.0,20.0 + (n.heat - 20.0) * retention + used * 0.8 + (loss + link_loss) * 1.2 + generated * 0.12 + infection_heat - cooling[id])
+		n.heat = maxf(20.0,20.0 + (n.heat - 20.0) * retention + used * 0.8 + (loss + link_loss) * 1.2 + generated * 0.12 + infection_heat - cooling_buffer[id])
 		if processing and adaptive and not n.isolated:
 			# Prototype trials do not contaminate estimates for standard actions.
 			if not experimental:
@@ -673,6 +688,8 @@ func step(allow_growth: bool = true, defense: bool = true) -> void:
 			kind = "security"
 		elif parent.heat > 42.0:
 			kind = "cooler" if _can_build("cooler") else "resistor"
+		elif stock[0] <= 8 and _can_build("extractor") and rng.randf() < 0.25:
+			kind = "extractor"
 		elif parent.energy < 3.0 or rng.randf() < 0.22:
 			kind = "collector"
 		elif rng.randf() < 0.15:
@@ -734,7 +751,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total}
 
 func restore(data: Dictionary) -> bool:
 	var legacy: bool = data.get("version") == 1
@@ -744,7 +761,8 @@ func restore(data: Dictionary) -> bool:
 	var old_immune: bool = old_resources or data.get("version") == 5
 	var old_security: bool = old_immune or data.get("version") == 6
 	var old_history: bool = old_security or data.get("version") == 7
-	if (not old_history and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_extractor: bool = old_history or data.get("version") == 8
+	if (not old_extractor and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -958,6 +976,11 @@ func restore(data: Dictionary) -> bool:
 		next_history = data.history.duplicate(true)
 		next_prospect = data.prospected
 		next_reroutes = data.reroutes
+	var next_extractor: int = 0
+	if not old_extractor:
+		if not data.get("extracted") is int or data.extracted < 0 or data.extracted > next_prospect:
+			return false
+		next_extractor = data.extracted
 	seed_value = data.seed
 	rng.seed = seed_value
 	rng.state = data.rng
@@ -979,6 +1002,7 @@ func restore(data: Dictionary) -> bool:
 	history = next_history
 	prospect_total = next_prospect
 	reroutes = next_reroutes
+	extractor_total = next_extractor
 	occupied = index
 	radius = bound
 	return true

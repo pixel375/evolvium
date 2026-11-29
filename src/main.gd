@@ -37,6 +37,9 @@ var active_slot: int = 0
 var allow_autosave: bool = true
 var history_label: Label
 var history_panel: PanelContainer
+var ui_elapsed: float = 0.0
+var discovery_panel: PanelContainer
+var discovery_label: Label
 
 func _ready() -> void:
 	var fresh = Model.new(int(Time.get_unix_time_from_system()))
@@ -70,6 +73,7 @@ func _ready() -> void:
 	_button(bar, "Follow", func(): follow = true)
 	_button(bar, "Save", _save)
 	_button(bar, "History", _toggle_history)
+	_button(bar, "Catalog", _toggle_catalog)
 	var lab_row = HBoxContainer.new()
 	column.add_child(lab_row)
 	slot_picker = OptionButton.new()
@@ -135,10 +139,44 @@ func _ready() -> void:
 	timeline.add_child(history_label)
 	_button(timeline,"Close history",_toggle_history)
 	history_panel.hide()
+	discovery_panel = PanelContainer.new()
+	layer.add_child(discovery_panel)
+	discovery_panel.position = Vector2(16,16)
+	var catalog = VBoxContainer.new()
+	discovery_panel.add_child(catalog)
+	discovery_label = Label.new()
+	catalog.add_child(discovery_label)
+	_button(catalog,"Close catalog",_toggle_catalog)
+	discovery_panel.hide()
 	_refresh()
+
+func _toggle_catalog() -> void:
+	discovery_panel.visible = not discovery_panel.visible
+	history_panel.hide()
+	if discovery_panel.visible:
+		_refresh_catalog()
+
+func _refresh_catalog() -> void:
+	var lines: PackedStringArray = ["COMPONENT BLUEPRINTS"]
+	for kind in Model.COST:
+		if not model.blueprint_unlocked(kind):
+			lines.append("LOCKED — %s" % kind.capitalize())
+			continue
+		var cost: Array = Model.COST[kind]
+		var materials: PackedStringArray = []
+		for i in range(cost.size()-1):
+			if cost[i+1] > 0:
+				materials.append("%s:%d" % [Model.SYMBOLS[i],cost[i+1]])
+		lines.append("%s | %d Bits | %s | Stock %d" % [kind.capitalize(),cost[0]," ".join(materials),model.inventory.get(kind,0)])
+	if model.blueprint_unlocked("processor_mk2"):
+		lines.append("MK II discovered at tick %d by #%d" % [model.research.discovered_tick,model.research.inventor])
+	else:
+		lines.append("MK II trial progress: %d/%d" % [model.research.trial_samples,Model.RESEARCH_SAMPLES])
+	discovery_label.text = "\n".join(lines)
 
 func _toggle_history() -> void:
 	history_panel.visible = not history_panel.visible
+	discovery_panel.hide()
 	if history_panel.visible:
 		_refresh_history()
 
@@ -261,7 +299,10 @@ func _process(delta: float) -> void:
 	if autosave >= 30.0 and allow_autosave:
 		autosave = 0.0
 		_save()
-	_refresh()
+	ui_elapsed += delta
+	if ui_elapsed >= 0.2:
+		ui_elapsed = 0.0
+		_refresh()
 	queue_redraw()
 
 func _refresh() -> void:
@@ -272,7 +313,9 @@ func _refresh() -> void:
 	hud.text += "\nFe %d C %d Co %d Ni %d | %.1f ticks/s%s" % [model.stock[3],model.stock[4],model.stock[5],model.stock[6],measured_tps," MAX" if max_mode else ""]
 	hud.text += "\nPower %.1f generated | %.1f used | %.1f stored" % [model.power.generated,model.power.used,model.power.stored_after]
 	hud.text += "\nSlot: %s | Blueprints: %d | MK II: %d/%d trials" % [slot_picker.get_item_text(active_slot),Model.COST.size() if model.blueprint_unlocked("processor_mk2") else Model.COST.size()-1, model.research.trial_samples, Model.RESEARCH_SAMPLES]
-	hud.text += "\nProspected %d | Failover routes %d" % [model.prospect_total,model.reroutes]
+	hud.text += "\nProspected %d (extractor %d) | Failover %d" % [model.prospect_total,model.extractor_total,model.reroutes]
+	if discovery_panel.visible:
+		_refresh_catalog()
 	if history_panel.visible:
 		_refresh_history()
 	hud.text += "\nInfected %d | Detected %d | Recovered %d | Last peak %d" % [model.infected_count(),model.outbreak.detected,model.outbreak.recovered,model.outbreak.last_peak]
@@ -375,6 +418,7 @@ func _draw() -> void:
 			"processor_mk2": color = Color("#b28bff")
 			"cooler": color = Color("#82e5ff")
 			"security": color = Color("#63d7a0")
+			"extractor": color = Color("#db9c5f")
 		match overlay:
 			1: color = Color("#36b7ec").lerp(Color("#ff5539"),clampf((n.heat-20.0)/35.0,0.0,1.0))
 			2: color = Color("#263741").lerp(Color("#ffe58c"),clampf(n.energy/12.0,0.0,1.0))
