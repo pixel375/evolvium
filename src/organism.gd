@@ -1,7 +1,7 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 4
+const VERSION = 5
 const MAX_JOBS = 8
 const BUILD_ENERGY = 0.35
 const FABRICATE_TICKS = 100
@@ -15,14 +15,15 @@ const ACTION_COST = [0.0, 0.7, 1.6]
 const ACTION_CAPACITY = [0, 1, 2]
 const ACTION_NAMES = ["idle", "efficient", "burst"]
 const DIRECTIONS = [Vector2i(1,0), Vector2i(0,1), Vector2i(-1,0), Vector2i(0,-1)]
-const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0], "collector": [24, 3, 2, 3], "processor_mk2": [28, 5, 4, 2]}
+const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0], "collector": [24, 3, 2, 3], "processor_mk2": [28, 5, 4, 2], "cooler": [20, 2, 1, 1, 1, 2, 1, 1]}
 const REPAIR_BITS = 12
 const REPAIR_COPPER = 2
 const CORE_POWER = 18.0
 const COLLECTOR_POWER = 8.0
 const LINK_EFFICIENCY = 0.92
-const MATERIALS = ["Copper", "Silicon", "Aluminum"]
-const START_STOCK = [60, 40, 30]
+const MATERIALS = ["Copper", "Silicon", "Aluminum", "Iron", "Carbon", "Cobalt", "Nickel"]
+const SYMBOLS = ["Cu","Si","Al","Fe","C","Co","Ni"]
+const START_STOCK = [60, 40, 30, 0, 0, 0, 0]
 var rng = RandomNumberGenerator.new()
 var seed_value: int
 var tick: int = 0
@@ -31,6 +32,7 @@ var stock: Array = START_STOCK.duplicate()
 var nodes: Array = []
 var occupied: Dictionary = {}
 var deposits: Dictionary = {}
+var deep_deposits: Dictionary = {}
 var events: Array = []
 var work_total: int = 0
 var repairs: int = 0
@@ -51,7 +53,7 @@ func _add(pos: Vector2i, parent: int, kind: String) -> void:
 	nodes.append({"id": id, "pos": pos, "parent": parent, "kind": kind, "health": 100.0,
 		"heat": 20.0, "energy": 0.0, "born": tick, "work": 0, "charge": 0.0,
 		"tasks": [0, 0], "completed": [0, 0], "policy": [0.0,0.0,0.0,0.0,0.0,0.0],
-		"trials": [0,0,0,0,0,0], "action": 1})
+		"trials": [0,0,0,0,0,0], "action": 1, "retired": false})
 	# Inherit estimates, never the parent’s observation counts or completed work.
 	if parent >= 0 and is_processor(kind) and is_processor(nodes[parent].kind):
 		for i in range(6):
@@ -77,7 +79,7 @@ func _can_build(kind: String) -> bool:
 	var cost: Array = COST[kind]
 	if bits < cost[0] + REPAIR_BITS or stock[0] < cost[1] + REPAIR_COPPER:
 		return false
-	for i in range(3):
+	for i in range(cost.size()-1):
 		if stock[i] < cost[i+1]:
 			return false
 	return true
@@ -85,7 +87,7 @@ func _can_build(kind: String) -> bool:
 func _pay(kind: String) -> void:
 	var cost: Array = COST[kind]
 	bits -= cost[0]
-	for i in range(3):
+	for i in range(cost.size()-1):
 		stock[i] -= cost[i+1]
 
 # Raw materials are reserved at fabrication; Bits are paid at installation.
@@ -111,10 +113,10 @@ func queue_fabrication(kind: String) -> bool:
 	var cost: Array = COST[kind]
 	if stock[0] < cost[1] + REPAIR_COPPER:
 		return false
-	for i in range(3):
+	for i in range(cost.size()-1):
 		if stock[i] < cost[i+1]:
 			return false
-	for i in range(3):
+	for i in range(cost.size()-1):
 		stock[i] -= cost[i+1]
 	jobs.append({"mode":"fabricate","kind":kind,"worker":0,"target":-1,"pos":Vector2i.ZERO,"done":0,"total":FABRICATE_TICKS})
 	_log("Queued fabrication: %s" % kind)
@@ -126,7 +128,7 @@ static func _install_duration(pos: Vector2i) -> int:
 func queue_install(kind: String, selected: int, replace_part: bool = false) -> bool:
 	if jobs.size() >= MAX_JOBS or not blueprint_unlocked(kind) or inventory.get(kind,0) <= 0:
 		return false
-	if selected < 0 or selected >= nodes.size() or bits < COST[kind][0] + REPAIR_BITS:
+	if selected < 0 or selected >= nodes.size() or nodes[selected].retired or bits < COST[kind][0] + REPAIR_BITS:
 		return false
 	var worker: int = selected
 	var target: int = -1
@@ -160,7 +162,7 @@ func cancel_job(index: int) -> bool:
 	if job.mode == "fabricate":
 		# Unstarted jobs return materials; started prototypes are scrapped.
 		if job.done == 0:
-			for i in range(3):
+			for i in range(cost.size()-1):
 				stock[i] += cost[i+1]
 	else:
 		# No hardware is installed until completion, so return the reserved part.
@@ -192,7 +194,7 @@ func _finish_construction() -> void:
 		var n: Dictionary = nodes[job.target]
 		# Same site and links; historical work remains, policy must relearn.
 		var old_cost: Array = COST[n.kind]
-		for i in range(3):
+		for i in range(old_cost.size()-1):
 			stock[i] += int(floor(float(old_cost[i+1]) * 0.5 * n.health / 100.0))
 		n.kind = job.kind
 		n.health = 100.0
@@ -214,6 +216,17 @@ func _mine(pos: Vector2i) -> void:
 	if deposit[1] > 0:
 		deposit[1] -= 1
 		stock[deposit[0]] += 1
+		return
+	# A separate seeded deeper vein preserves existing surface deposits and IDs.
+	if not deep_deposits.has(pos):
+		var local = RandomNumberGenerator.new()
+		local.seed = hash([seed_value, pos.x, pos.y, "deep"])
+		deep_deposits[pos] = [local.randi_range(3,6),local.randi_range(2,8)]
+		_log("Discovered %s deposit at %s" % [MATERIALS[deep_deposits[pos][0]],str(pos)])
+	var deep: Array = deep_deposits[pos]
+	if deep[1] > 0:
+		deep[1] -= 1
+		stock[deep[0]] += 1
 
 # Each processing chip learns an action value for cool and hot contexts.
 # Task queues model diagnostic and signal verification demand; this is not
@@ -295,17 +308,25 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 	var incoming: Array[float] = []
 	incoming.resize(nodes.size())
 	incoming.fill(0.0)
+	var cooling: Array[float] = []
+	cooling.resize(nodes.size())
+	cooling.fill(0.0)
+	for n in nodes:
+		if n.kind == "cooler" and not n.retired and n.health > 0.0 and n.energy >= 0.65:
+			cooling[n.parent] += 1.5
 	var children: Array = []
 	children.resize(nodes.size())
 	for i in range(nodes.size()):
 		children[i] = []
 	for n in nodes:
-		if n.parent >= 0 and n.health > 0.0:
+		if n.parent >= 0 and not n.retired and n.health > 0.0:
 			children[n.parent].append(n.id)
 	power = {"generated": 0.0, "stored_before": 0.0, "stored_after": 0.0, "used": 0.0, "lost": 0.0, "unused": 0.0}
 	for n in nodes:
 		power.stored_before += n.charge
 	for n in nodes:
+		if n.retired:
+			continue
 		var id: int = n.id
 		var supplied: float = incoming[id]
 		if n.health <= 0.0:
@@ -331,6 +352,11 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 		var used: float = minf(remaining, 0.15)
 		remaining -= used
 		var loss: float = 0.0
+		# Cooling effect is applied to the parent on the following tick,
+		# only when the cooler had enough incoming energy to pay its cost.
+		if n.kind == "cooler" and remaining >= 0.5:
+			remaining -= 0.5
+			used += 0.5
 		if n.kind == "resistor":
 			loss = remaining * 0.35
 			remaining -= loss
@@ -383,7 +409,7 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 		power.lost += loss + link_loss
 		# Heat is driven by local consumption, transmission loss and generation.
 		var retention: float = 0.70 if id == 0 else 0.86
-		n.heat = 20.0 + (n.heat - 20.0) * retention + used * 0.8 + (loss + link_loss) * 1.2 + generated * 0.12
+		n.heat = maxf(20.0,20.0 + (n.heat - 20.0) * retention + used * 0.8 + (loss + link_loss) * 1.2 + generated * 0.12 - cooling[id])
 		if processing and adaptive:
 			# Prototype trials do not contaminate estimates for standard actions.
 			if not experimental:
@@ -401,7 +427,7 @@ func step(allow_growth: bool = true) -> void:
 	# A repair reserve is protected from autonomous expansion.
 	if tick % 8 == 0 and bits >= REPAIR_BITS and stock[0] >= REPAIR_COPPER:
 		for n in nodes:
-			if n.id != 0 and n.health <= 0.0 and nodes[n.parent].health > 0.0 and nodes[n.parent].energy >= 0.1:
+			if n.id != 0 and not n.retired and n.health <= 0.0 and nodes[n.parent].health > 0.0 and nodes[n.parent].energy >= 0.1:
 				bits -= REPAIR_BITS
 				stock[0] -= REPAIR_COPPER
 				n.health = 65.0
@@ -413,14 +439,14 @@ func step(allow_growth: bool = true) -> void:
 		return
 	for attempt in range(mini(32, nodes.size()*4)):
 		var parent: Dictionary = nodes[rng.randi_range(0, nodes.size()-1)]
-		if parent.health <= 0.0 or parent.energy < 0.5:
+		if parent.retired or parent.health <= 0.0 or parent.energy < 0.5:
 			continue
 		var pos: Vector2i = parent.pos + DIRECTIONS[rng.randi_range(0,3)]
 		if occupied.has(pos) or _reserved_position(pos):
 			continue
 		var kind: String = "processor"
 		if parent.heat > 42.0:
-			kind = "resistor"
+			kind = "cooler" if _can_build("cooler") else "resistor"
 		elif parent.energy < 3.0 or rng.randf() < 0.22:
 			kind = "collector"
 		elif rng.randf() < 0.15:
@@ -435,8 +461,42 @@ func step(allow_growth: bool = true) -> void:
 				_log("Built %s #%d" % [candidate, nodes.size()-1])
 				return
 
+# Dismantling is deliberately leaf-only until safe rerouting exists.
+# Retired records retain immutable IDs and historical work; no live child or
+# queued job can reference them. A freed site can be reused without ID reuse.
+func can_dismantle(id: int) -> bool:
+	if id <= 0 or id >= nodes.size() or nodes[id].retired:
+		return false
+	for n in nodes:
+		if not n.retired and n.parent == id:
+			return false
+	for job in jobs:
+		if job.worker == id or job.target == id:
+			return false
+	return true
+
+func dismantle(id: int) -> bool:
+	if not can_dismantle(id):
+		return false
+	var n: Dictionary = nodes[id]
+	var recipe: Array = COST[n.kind]
+	for i in range(recipe.size()-1):
+		stock[i] += int(floor(float(recipe[i+1])*0.5*n.health/100.0))
+	var discarded: float = n.charge
+	n.retired = true
+	n.health = 0.0
+	n.energy = 0.0
+	n.charge = 0.0
+	n.tasks = [0,0]
+	occupied.erase(n.pos)
+	radius = 0.0
+	for pos in occupied:
+		radius = maxf(radius,Vector2(pos).length())
+	_log("Dismantled #%d; discarded %.1f stored energy" % [id,discarded])
+	return true
+
 func damage(id: int) -> void:
-	if id > 0 and id < nodes.size() and nodes[id].health > 0.0:
+	if id > 0 and id < nodes.size() and not nodes[id].retired and nodes[id].health > 0.0:
 		nodes[id].health = 0.0
 		nodes[id].energy = 0.0
 		_log("Experiment: disabled #%d" % id)
@@ -444,16 +504,17 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true)}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true)}
 
 func restore(data: Dictionary) -> bool:
 	var legacy: bool = data.get("version") == 1
 	var old_schema: bool = legacy or data.get("version") == 2
 	var old_inventory: bool = old_schema or data.get("version") == 3
-	if (not old_inventory and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_resources: bool = old_inventory or data.get("version") == 4
+	if (not old_resources and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
-	if incoming.is_empty() or data.stock.size() != 3:
+	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
 		return false
 	for key in ["seed","rng","tick","bits","work","repairs"]:
 		if not data.get(key) is int:
@@ -502,7 +563,11 @@ func restore(data: Dictionary) -> bool:
 			return false
 		if n.kind == "processor_mk2" and next_research.discovered_tick < 0:
 			return false
-		if index.has(n.pos):
+		if old_resources:
+			n.retired = false
+		if not n.get("retired") is bool or (i == 0 and n.retired):
+			return false
+		if not n.retired and (index.has(n.pos) or (i > 0 and incoming[n.parent].retired)):
 			return false
 		for key in ["health","heat","energy","charge"]:
 			if not n.get(key) is float or not is_finite(n[key]) or n[key] < 0.0:
@@ -529,14 +594,31 @@ func restore(data: Dictionary) -> bool:
 					return false
 		if n.completed[0] + n.completed[1] != n.work or not n.get("action") is int or n.action < 0 or n.action > 2:
 			return false
-		index[n.pos] = i
-		bound = maxf(bound, Vector2(n.pos).length())
+		if n.retired:
+			if n.health != 0.0 or n.energy != 0.0 or n.charge != 0.0:
+				return false
+		else:
+			index[n.pos] = i
+			bound = maxf(bound, Vector2(n.pos).length())
 	for pos in data.deposits:
 		var d = data.deposits[pos]
 		if not pos is Vector2i or not d is Array or d.size() != 2:
 			return false
 		if not d[0] is int or d[0] < 0 or d[0] > 2 or not d[1] is int or d[1] < 0:
 			return false
+	var next_deep: Dictionary = {}
+	if not old_resources:
+		if not data.get("deep_deposits") is Dictionary:
+			return false
+		for pos in data.deep_deposits:
+			var d = data.deep_deposits[pos]
+			if not pos is Vector2i or not d is Array or d.size() != 2:
+				return false
+			if not d[0] is int or d[0] < 3 or d[0] >= MATERIALS.size() or not d[1] is int or d[1] < 0:
+				return false
+			if not data.deposits.has(pos) or data.deposits[pos][1] != 0:
+				return false
+		next_deep = data.deep_deposits.duplicate(true)
 	for event in data.events:
 		if not event is String:
 			return false
@@ -561,7 +643,7 @@ func restore(data: Dictionary) -> bool:
 			for key in ["worker","target","done","total"]:
 				if not job.get(key) is int:
 					return false
-			if job.worker < 0 or job.worker >= incoming.size() or job.done < 0 or job.done >= job.total:
+			if job.worker < 0 or job.worker >= incoming.size() or incoming[job.worker].retired or job.done < 0 or job.done >= job.total:
 				return false
 			if job.mode == "fabricate":
 				if job.worker != 0 or job.target != -1 or job.pos != Vector2i.ZERO or job.total != FABRICATE_TICKS:
@@ -574,7 +656,7 @@ func restore(data: Dictionary) -> bool:
 				if job.target <= 0 or job.target >= incoming.size() or replacements.has(job.target):
 					return false
 				var target: Dictionary = incoming[job.target]
-				if target.parent != job.worker or target.pos != job.pos or not is_processor(target.kind) or not is_processor(job.kind) or target.kind == job.kind or job.total != _install_duration(job.pos):
+				if target.retired or target.parent != job.worker or target.pos != job.pos or not is_processor(target.kind) or not is_processor(job.kind) or target.kind == job.kind or job.total != _install_duration(job.pos):
 					return false
 				replacements[job.target] = true
 		next_jobs = data.jobs.duplicate(true)
@@ -584,8 +666,11 @@ func restore(data: Dictionary) -> bool:
 	tick = data.tick
 	bits = data.bits
 	stock = data.stock.duplicate()
+	while stock.size() < MATERIALS.size():
+		stock.append(0)
 	nodes = incoming.duplicate(true)
 	deposits = data.deposits.duplicate(true)
+	deep_deposits = next_deep
 	events = data.events.duplicate()
 	work_total = data.work
 	repairs = data.repairs

@@ -53,7 +53,7 @@ func _initialize() -> void:
 	var emergency = Model.new(17)
 	emergency._add(Vector2i.RIGHT, 0, "processor")
 	emergency.damage(1)
-	emergency.stock = [Model.REPAIR_COPPER,0,0]
+	emergency.stock = [Model.REPAIR_COPPER,0,0,0,0,0,0]
 	emergency.deposits[Vector2i.ZERO] = [0,0]
 	emergency.bits = Model.REPAIR_BITS
 	emergency.tick = 7
@@ -66,7 +66,7 @@ func _initialize() -> void:
 	reserve.bits = Model.REPAIR_BITS + 7
 	check(not reserve._can_build("resistor"), "Cannot spend reserved Bits")
 	reserve.bits = Model.REPAIR_BITS + 8
-	reserve.stock = [Model.REPAIR_COPPER + 2,1,0]
+	reserve.stock = [Model.REPAIR_COPPER + 2,1,0,0,0,0,0]
 	check(reserve._can_build("resistor"), "Can build exactly above reserves")
 	reserve._pay("resistor")
 	check(reserve.bits == Model.REPAIR_BITS and reserve.stock[0] == Model.REPAIR_COPPER, "Construction leaves reserves intact")
@@ -94,6 +94,8 @@ func _initialize() -> void:
 	migration._complete_tasks(migration.nodes[1],1)
 	var legacy = migration.snapshot()
 	legacy.version = 1
+	legacy.stock = legacy.stock.slice(0,3)
+	legacy.erase("deep_deposits")
 	legacy.erase("research")
 	for n in legacy.nodes:
 		for field in ["tasks","completed","policy","trials","action"]:
@@ -102,6 +104,8 @@ func _initialize() -> void:
 	check(restored.snapshot().version == Model.VERSION and restored.work_total == migration.work_total, "Migration preserves work and upgrades schema")
 	var v2 = migration.snapshot()
 	v2.version = 2
+	v2.stock = v2.stock.slice(0,3)
+	v2.erase("deep_deposits")
 	v2.erase("research")
 	check(restored.restore(v2), "Legacy v2 save migrates")
 	var worker = Model.new(3)
@@ -197,9 +201,67 @@ func _initialize() -> void:
 	check(factory.cancel_job(0) and factory.inventory["capacitor"] == 1, "Cancelled installation returns uninstalled part")
 	var v3 = migration.snapshot()
 	v3.version = 3
+	v3.stock = v3.stock.slice(0,3)
+	v3.erase("deep_deposits")
 	v3.erase("inventory")
 	v3.erase("jobs")
 	check(restored.restore(v3) and restored.jobs.is_empty(), "v3 migrates empty inventory and queue")
+	var ore = Model.new(19)
+	ore.deposits[Vector2i.ZERO] = [0,0]
+	ore._mine(Vector2i.ZERO)
+	var vein: Array = ore.deep_deposits[Vector2i.ZERO]
+	check(vein[0] >= 3 and vein[0] <= 6 and ore.stock[vein[0]] == 1, "Deep vein produces new material")
+	var remaining_ore: int = vein[1]
+	for i in range(remaining_ore+5):
+		ore._mine(Vector2i.ZERO)
+	check(vein[1] == 0 and ore.stock[vein[0]] == remaining_ore+1, "Deep deposits finite")
+	check(not ore.queue_fabrication("cooler"), "Cooler requires advanced materials")
+	ore.stock = [60,40,30,1,2,1,1]
+	check(ore.queue_fabrication("cooler"), "Advanced recipe can be reserved")
+	check(ore.stock.slice(3) == [0,0,0,0], "All advanced ingredients charged")
+	check(ore.cancel_job(0) and ore.stock.slice(3) == [1,2,1,1], "Advanced ingredients refunded before work")
+	var thermal = Model.new(24)
+	var control = Model.new(24)
+	thermal._add(Vector2i.RIGHT,0,"cooler")
+	control._add(Vector2i.RIGHT,0,"capacitor")
+	# At steady state, powered cooler reduces parent heat despite its load.
+	for i in range(60):
+		thermal.step(false)
+		control.step(false)
+		var ledger: Dictionary = thermal.power
+		check(absf(ledger.generated+ledger.stored_before-ledger.used-ledger.lost-ledger.unused-ledger.stored_after)<0.00001,"Cooling energy accounted")
+	check(thermal.nodes[0].heat < control.nodes[0].heat,"Powered cooler reduces parent heat")
+	var recycle = Model.new(9)
+	recycle._add(Vector2i.RIGHT,0,"processor")
+	recycle._add(Vector2i(2,0),1,"capacitor")
+	check(not recycle.dismantle(0) and not recycle.dismantle(1), "Core and live branch protected")
+	var before_recycle: int = recycle.stock[0]
+	var before_bits: int = recycle.bits
+	check(recycle.dismantle(2), "Leaf dismantled")
+	check(recycle.stock[0] == before_recycle+1 and recycle.bits == before_bits, "Partial material recovery, no Bits refund")
+	check(not recycle.dismantle(2) and not recycle.occupied.has(Vector2i(2,0)), "No repeat salvage, slot freed")
+	recycle._add(Vector2i(2,0),1,"resistor")
+	check(recycle.nodes[3].id == 3 and recycle.nodes[2].retired, "Reused site has fresh ID")
+	check(restored.restore(recycle.snapshot()) and restored.occupied[Vector2i(2,0)] == 3, "Retired ID and reused coordinate survive save")
+	for i in range(16):
+		recycle.step(false)
+	check(recycle.nodes[2].health == 0.0 and recycle.nodes[2].retired, "Retired component not repaired")
+	var replacement = Model.new(14)
+	replacement._add(Vector2i.RIGHT,0,"processor")
+	for i in range(Model.RESEARCH_SAMPLES):
+		replacement._record_trial(replacement.nodes[1],false,0.7)
+		replacement._record_trial(replacement.nodes[1],true,Model.MK2_COST)
+	replacement.inventory["processor_mk2"] = 1
+	check(replacement.queue_install("processor_mk2",1,true), "Compatible replacement queued")
+	check(not replacement.dismantle(1), "Queued replacement protects target")
+	for i in range(Model._install_duration(Vector2i.RIGHT)):
+		replacement.step(false)
+	check(replacement.jobs.is_empty() and replacement.nodes[1].kind == "processor_mk2" and replacement.nodes[1].parent == 0, "Replacement retains identity and link")
+	var v4 = migration.snapshot()
+	v4.version = 4
+	v4.stock = v4.stock.slice(0,3)
+	v4.erase("deep_deposits")
+	check(restored.restore(v4) and restored.stock.size() == 7 and restored.stock.slice(3) == [0,0,0,0], "v4 resource migration preserves original balances")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

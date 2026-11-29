@@ -23,6 +23,14 @@ var craft_button: Button
 var place_button: Button
 var replace_button: Button
 var cancel_button: Button
+var recycle_button: Button
+var overlay: int = 0
+var budget: int = 6000
+var max_mode: bool = false
+var ticks_window: int = 0
+var window_time: float = 0.0
+var measured_tps: float = 0.0
+var performance_picker: OptionButton
 
 func _ready() -> void:
 	var fresh = Model.new(int(Time.get_unix_time_from_system()))
@@ -47,9 +55,10 @@ func _ready() -> void:
 	var bar = HBoxContainer.new()
 	column.add_child(bar)
 	_button(bar, "Pause", func(): paused = not paused)
-	_button(bar, "1x", func(): speed = 1.0)
-	_button(bar, "4x", func(): speed = 4.0)
-	_button(bar, "16x", func(): speed = 16.0)
+	_button(bar, "1x", func(): _set_speed(1.0))
+	_button(bar, "4x", func(): _set_speed(4.0))
+	_button(bar, "16x", func(): _set_speed(16.0))
+	_button(bar, "Max", func(): max_mode = true)
 	_button(bar, "Follow", func(): follow = true)
 	_button(bar, "Save", _save)
 	inspect = Label.new()
@@ -57,6 +66,20 @@ func _ready() -> void:
 	var experiment = HBoxContainer.new()
 	column.add_child(experiment)
 	_button(experiment, "Disable selected", func(): model.damage(selected))
+	recycle_button = _button(experiment,"Dismantle leaf",_dismantle)
+	var controls = HBoxContainer.new()
+	column.add_child(controls)
+	performance_picker = OptionButton.new()
+	for name in ["Eco","Balanced","Performance","High"]:
+		performance_picker.add_item(name)
+	performance_picker.select(1)
+	performance_picker.item_selected.connect(func(index): budget = [2000,6000,10000,14000][index])
+	controls.add_child(performance_picker)
+	var overlay_picker = OptionButton.new()
+	for name in ["Circuit","Heat","Energy","Health","Resources"]:
+		overlay_picker.add_item(name)
+	overlay_picker.item_selected.connect(func(index): overlay = index)
+	controls.add_child(overlay_picker)
 	var fab_row = HBoxContainer.new()
 	column.add_child(fab_row)
 	blueprint_picker = OptionButton.new()
@@ -92,6 +115,17 @@ func _fabrication_request(mode: String) -> void:
 	var ok: bool = model.queue_fabrication(kind) if mode == "fabricate" else model.queue_install(kind,selected,mode == "replace")
 	status.text = "Job queued" if ok else "Cannot queue: check resources, blueprint, selection and compatibility"
 
+func _set_speed(value: float) -> void:
+	max_mode = false
+	speed = value
+
+func _dismantle() -> void:
+	if model.dismantle(selected):
+		selected = -1
+		status.text = "Component dismantled"
+	else:
+		status.text = "Only unreserved leaf components can be dismantled"
+
 func _save() -> void:
 	var err: Error = Storage.write(model)
 	status.text = "Saved at tick %d" % model.tick if err == OK else "Save error %d" % err
@@ -102,11 +136,17 @@ func _process(delta: float) -> void:
 		accumulator += minf(delta, 0.25) * speed
 		var start: int = Time.get_ticks_usec()
 		var count: int = 0
-		while accumulator >= 0.2 and count < 64 and Time.get_ticks_usec()-start < 6000:
+		while (max_mode or accumulator >= 0.2) and count < 64 and Time.get_ticks_usec()-start < budget:
 			model.step()
-			accumulator -= 0.2
+			accumulator = maxf(0.0,accumulator-0.2)
 			count += 1
+			ticks_window += 1
 		accumulator = minf(accumulator, 1.0)
+	window_time += delta
+	if window_time >= 1.0:
+		measured_tps = float(ticks_window)/window_time
+		window_time = 0.0
+		ticks_window = 0
 	if follow:
 		camera.position = camera.position.lerp(Vector2.ZERO, minf(delta*4.0,1.0))
 		var view: Vector2 = get_viewport_rect().size
@@ -121,17 +161,22 @@ func _process(delta: float) -> void:
 
 func _refresh() -> void:
 	hud.text = "Tick %d  |  Components %d  |  Bits %d\nCu %d  Si %d  Al %d  |  Work %d  |  Repairs %d\n%s  %.0fx  |  %s" % [
-		model.tick,model.nodes.size(),model.bits,model.stock[0],model.stock[1],model.stock[2],
+		model.tick,model.occupied.size(),model.bits,model.stock[0],model.stock[1],model.stock[2],
 		model.work_total,model.repairs,"Paused" if paused else "Running",speed,
 		model.events[0] if not model.events.is_empty() else "Core awakened"]
+	hud.text += "\nFe %d C %d Co %d Ni %d | %.1f ticks/s%s" % [model.stock[3],model.stock[4],model.stock[5],model.stock[6],measured_tps," MAX" if max_mode else ""]
 	hud.text += "\nPower %.1f generated | %.1f used | %.1f stored" % [model.power.generated,model.power.used,model.power.stored_after]
-	hud.text += "\nBlueprints: %d | MK II research: %d/%d trials" % [5 if model.blueprint_unlocked("processor_mk2") else 4, model.research.trial_samples, Model.RESEARCH_SAMPLES]
+	hud.text += "\nBlueprints: %d | MK II research: %d/%d trials" % [6 if model.blueprint_unlocked("processor_mk2") else 5, model.research.trial_samples, Model.RESEARCH_SAMPLES]
 	for i in range(blueprint_picker.item_count):
 		var kind: String = blueprint_picker.get_item_metadata(i)
 		blueprint_picker.set_item_disabled(i,not model.blueprint_unlocked(kind))
 	var chosen: String = blueprint_picker.get_item_metadata(blueprint_picker.selected)
 	var cost: Array = Model.COST[chosen]
-	inventory_label.text = "Stock: %d %s | Craft Cu %d Si %d Al %d | Install %d Bits" % [model.inventory.get(chosen,0),chosen,cost[1],cost[2],cost[3],cost[0]]
+	var ingredients: PackedStringArray = []
+	for i in range(cost.size()-1):
+		if cost[i+1] > 0:
+			ingredients.append("%s %d" % [Model.SYMBOLS[i],cost[i+1]])
+	inventory_label.text = "Stock: %d %s | %d Bits\nCraft: %s" % [model.inventory.get(chosen,0),chosen,cost[0],"  ".join(ingredients)]
 	queue_label.text = "Construction queue: empty"
 	if not model.jobs.is_empty():
 		var job: Dictionary = model.jobs[0]
@@ -140,11 +185,15 @@ func _refresh() -> void:
 	place_button.disabled = selected < 0 or model.inventory.get(chosen,0) <= 0
 	replace_button.disabled = selected <= 0 or model.inventory.get(chosen,0) <= 0
 	cancel_button.disabled = model.jobs.is_empty()
+	recycle_button.disabled = not model.can_dismantle(selected)
 	inspect.text = "Select a component to inspect"
 	if selected >= 0 and selected < model.nodes.size():
 		var n: Dictionary = model.nodes[selected]
 		inspect.text = "#%d %s | Health %.0f%% | Heat %.1f | Supply %.2f\nAge %d ticks | Work %d | Charge %.1f" % [
 			n.id,n.kind,n.health,n.heat,n.energy,model.tick-n.born,n.work,n.charge]
+		var vein: Array = model.deep_deposits.get(n.pos,model.deposits.get(n.pos,[]))
+		if not vein.is_empty():
+			inspect.text += "\nDeposit: %s (%d remaining)" % [Model.MATERIALS[vein[0]],vein[1]]
 		if Model.is_processor(n.kind):
 			inspect.text += "\nTasks: %d diagnostic / %d signal pending | %s" % [n.tasks[0],n.tasks[1],Model.ACTION_NAMES[n.action]]
 			inspect.text += "\nCompleted: %d diagnostic / %d signal" % [n.completed[0],n.completed[1]]
@@ -181,6 +230,8 @@ func _draw() -> void:
 			var marker: Vector2 = Vector2(job.pos)*CELL
 			draw_rect(Rect2(marker-Vector2(9,9),Vector2(18,18)),Color("#ffcf66"),false,1.5)
 	for n in model.nodes:
+		if n.retired:
+			continue
 		var p: Vector2 = Vector2(n.pos)*CELL
 		if n.parent >= 0:
 			var q: Vector2 = Vector2(model.nodes[n.parent].pos)*CELL
@@ -198,7 +249,16 @@ func _draw() -> void:
 			"resistor": color = Color("#d2ac6a")
 			"collector": color = Color("#83d58b")
 			"processor_mk2": color = Color("#b28bff")
-		if n.health <= 0.0:
+			"cooler": color = Color("#82e5ff")
+		match overlay:
+			1: color = Color("#36b7ec").lerp(Color("#ff5539"),clampf((n.heat-20.0)/35.0,0.0,1.0))
+			2: color = Color("#263741").lerp(Color("#ffe58c"),clampf(n.energy/12.0,0.0,1.0))
+			3: color = Color("#a32a42").lerp(Color("#58d69c"),clampf(n.health/100.0,0.0,1.0))
+			4:
+				var vein: Array = model.deep_deposits.get(n.pos,model.deposits.get(n.pos,[]))
+				var colors = ["#cd8751","#a1b7f1","#c4cad4","#a27f69","#888888","#4775ed","#7fc6a0"]
+				color = Color(colors[vein[0]]) if not vein.is_empty() and vein[1]>0 else Color("#354652")
+		if n.health <= 0.0 and overlay != 3:
 			color = Color("#8c3c42")
 		var size: float = 25.0 if n.kind == "core" else 13.0
 		var rect = Rect2(p-Vector2.ONE*size/2.0,Vector2.ONE*size)
