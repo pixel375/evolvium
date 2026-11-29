@@ -1,7 +1,8 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 10
+const VERSION = 11
+const HUB_PART_CAPACITY = 16
 const HUB_CAPACITY = 64
 const DELIVERY_TICKS_PER_CELL = 12
 const DELIVERY_BASE_TICKS = 20
@@ -59,6 +60,9 @@ var research: Dictionary = RESEARCH_START.duplicate()
 var inventory: Dictionary = {}
 # Each hub has its own finite material store; IDs remain stable.
 var hub_stock: Dictionary = {}
+var hub_parts: Dictionary = {}
+var returned_total: int = 0
+var returned_parts: int = 0
 var delivered_total: int = 0
 var jobs: Array = []
 var outbreak: Dictionary = OUTBREAK_START.duplicate()
@@ -102,6 +106,7 @@ func _add(pos: Vector2i, parent: int, kind: String) -> void:
 	spatial.put(pos,id)
 	if kind == "hub":
 		hub_stock[id] = [0,0,0,0,0,0,0]
+		hub_parts[id] = {}
 	radius = maxf(radius, Vector2(pos).length())
 
 func _log(message: String) -> void:
@@ -172,7 +177,65 @@ func hub_committed(id: int) -> int:
 	for job in jobs:
 		if job.worker == id and (job.mode == "supply" or (job.mode == "fabricate" and job.done == 0)):
 			amount += _material_count(COST[job.kind])
+		elif job.worker == id and job.mode == "return":
+			amount += _stock_count(job.cargo)
 	return amount
+
+func _parts_at(source: int) -> Dictionary:
+	return inventory if source == 0 else hub_parts[source]
+
+static func _part_count(parts: Dictionary) -> int:
+	var count: int = 0
+	for amount in parts.values():
+		count += amount
+	return count
+
+func hub_parts_committed(id: int) -> int:
+	if not hub_parts.has(id):
+		return 0
+	var count: int = _part_count(hub_parts[id])
+	for job in jobs:
+		if job.source == id and job.mode in ["fabricate","place","replace","return_part"]:
+			count += 1
+	return count
+
+func nearest_part_source(kind: String, pos: Vector2i) -> int:
+	var best: int = 0 if inventory.get(kind,0) > 0 else -1
+	var distance: int = absi(pos.x)+absi(pos.y) if best == 0 else 2147483647
+	for id in hub_parts:
+		if not _live_hub(id) or nodes[id].isolated or hub_parts[id].get(kind,0) <= 0:
+			continue
+		var delta: Vector2i = pos-nodes[id].pos
+		var candidate: int = absi(delta.x)+absi(delta.y)
+		if candidate < distance or (candidate == distance and (best < 0 or id < best)):
+			best = id
+			distance = candidate
+	return best
+
+func total_parts(kind: String) -> int:
+	var count: int = inventory.get(kind,0)
+	for id in hub_parts:
+		count += hub_parts[id].get(kind,0)
+	return count
+
+func queue_return(hub: int) -> bool:
+	if jobs.size() >= MAX_JOBS or not _live_hub(hub) or _stock_count(hub_stock[hub]) == 0:
+		return false
+	var cargo: Array = hub_stock[hub].duplicate()
+	hub_stock[hub].fill(0)
+	var pos: Vector2i = nodes[hub].pos
+	jobs.append({"mode":"return","kind":"hub","worker":hub,"source":hub,"target":-1,"pos":pos,"done":0,"total":_delivery_duration(pos),"cargo":cargo})
+	_log("Returning materials from hub #%d" % hub)
+	return true
+
+func queue_return_part(kind: String, hub: int) -> bool:
+	if jobs.size() >= MAX_JOBS or not _live_hub(hub) or not blueprint_unlocked(kind) or hub_parts[hub].get(kind,0) <= 0:
+		return false
+	hub_parts[hub][kind] -= 1
+	var pos: Vector2i = nodes[hub].pos
+	jobs.append({"mode":"return_part","kind":kind,"worker":hub,"source":hub,"target":-1,"pos":pos,"done":0,"total":_delivery_duration(pos)})
+	_log("Returning %s from hub #%d" % [kind,hub])
+	return true
 
 static func _delivery_duration(pos: Vector2i) -> int:
 	return DELIVERY_BASE_TICKS + DELIVERY_TICKS_PER_CELL*(absi(pos.x)+absi(pos.y))
@@ -189,7 +252,7 @@ func queue_supply(kind: String, hub: int) -> bool:
 	for i in range(cost.size()-1):
 		stock[i] -= cost[i+1]
 	var pos: Vector2i = nodes[hub].pos
-	jobs.append({"mode":"supply","kind":kind,"worker":hub,"target":-1,"pos":pos,"done":0,"total":_delivery_duration(pos)})
+	jobs.append({"mode":"supply","kind":kind,"worker":hub,"source":0,"target":-1,"pos":pos,"done":0,"total":_delivery_duration(pos)})
 	_log("Supply shipment to hub #%d: %s recipe" % [hub,kind])
 	return true
 
@@ -198,6 +261,8 @@ func queue_fabrication(kind: String, worker: int = 0) -> bool:
 		return false
 	var cost: Array = COST[kind]
 	var source: Array = stock if worker == 0 else hub_stock[worker]
+	if worker != 0 and hub_parts_committed(worker) >= HUB_PART_CAPACITY:
+		return false
 	if worker == 0 and source[0] < cost[1] + REPAIR_COPPER:
 		return false
 	for i in range(cost.size()-1):
@@ -205,15 +270,16 @@ func queue_fabrication(kind: String, worker: int = 0) -> bool:
 			return false
 	for i in range(cost.size()-1):
 		source[i] -= cost[i+1]
-	jobs.append({"mode":"fabricate","kind":kind,"worker":worker,"target":-1,"pos":nodes[worker].pos,"done":0,"total":FABRICATE_TICKS})
+	jobs.append({"mode":"fabricate","kind":kind,"worker":worker,"source":worker,"target":-1,"pos":nodes[worker].pos,"done":0,"total":FABRICATE_TICKS})
 	_log("Queued fabrication at #%d: %s" % [worker,kind])
 	return true
 
-static func _install_duration(pos: Vector2i) -> int:
-	return INSTALL_TICKS + DISTANCE_TICKS * (absi(pos.x) + absi(pos.y))
+static func _install_duration(pos: Vector2i, origin: Vector2i = Vector2i.ZERO) -> int:
+	var delta: Vector2i = pos-origin
+	return INSTALL_TICKS + DISTANCE_TICKS * (absi(delta.x) + absi(delta.y))
 
 func queue_install(kind: String, selected: int, replace_part: bool = false) -> bool:
-	if jobs.size() >= MAX_JOBS or not blueprint_unlocked(kind) or inventory.get(kind,0) <= 0:
+	if jobs.size() >= MAX_JOBS or not blueprint_unlocked(kind):
 		return false
 	if selected < 0 or selected >= nodes.size() or nodes[selected].retired or bits < COST[kind][0] + REPAIR_BITS:
 		return false
@@ -235,9 +301,13 @@ func queue_install(kind: String, selected: int, replace_part: bool = false) -> b
 		if candidate == null:
 			return false
 		pos = candidate
-	inventory[kind] -= 1
+	var source: int = nearest_part_source(kind,pos)
+	if source < 0:
+		return false
+	var parts: Dictionary = _parts_at(source)
+	parts[kind] -= 1
 	bits -= COST[kind][0]
-	jobs.append({"mode":"replace" if replace_part else "place","kind":kind,"worker":worker,"target":target,"pos":pos,"done":0,"total":_install_duration(pos)})
+	jobs.append({"mode":"replace" if replace_part else "place","kind":kind,"worker":worker,"source":source,"target":target,"pos":pos,"done":0,"total":_install_duration(pos,nodes[source].pos)})
 	_log("Queued %s: %s" % [jobs.back().mode,kind])
 	return true
 
@@ -251,6 +321,12 @@ func cancel_job(index: int) -> bool:
 		# to the origin; energy already spent is never refunded.
 		for i in range(cost.size()-1):
 			stock[i] += cost[i+1]
+	elif job.mode == "return":
+		for i in range(MATERIALS.size()):
+			hub_stock[job.worker][i] += job.cargo[i]
+	elif job.mode == "return_part":
+		var parts: Dictionary = _parts_at(job.source)
+		parts[job.kind] = parts.get(job.kind,0)+1
 	elif job.mode == "fabricate":
 		# Unstarted jobs return materials to their original store.
 		if job.done == 0:
@@ -259,7 +335,8 @@ func cancel_job(index: int) -> bool:
 				source[i] += cost[i+1]
 	else:
 		# No hardware is installed until completion, so return the reserved part.
-		inventory[job.kind] = inventory.get(job.kind,0) + 1
+		var parts: Dictionary = _parts_at(job.source)
+		parts[job.kind] = parts.get(job.kind,0)+1
 		if job.done == 0:
 			bits += cost[0]
 	jobs.remove_at(index)
@@ -271,6 +348,8 @@ func _construction_energy(id: int, remaining: float) -> float:
 		return 0.0
 	var job: Dictionary = jobs[0]
 	if job.worker != id or job.done >= job.total:
+		return 0.0
+	if job.mode in ["place","replace"] and job.source > 0 and (not _live_hub(job.source) or nodes[job.source].isolated):
 		return 0.0
 	job.done += 1
 	return BUILD_ENERGY
@@ -285,8 +364,16 @@ func _finish_construction() -> void:
 		for i in range(cost.size()-1):
 			destination[i] += cost[i+1]
 		delivered_total += _material_count(cost)
+	elif job.mode == "return":
+		for i in range(MATERIALS.size()):
+			stock[i] += job.cargo[i]
+		returned_total += _stock_count(job.cargo)
+	elif job.mode == "return_part":
+		inventory[job.kind] = inventory.get(job.kind,0)+1
+		returned_parts += 1
 	elif job.mode == "fabricate":
-		inventory[job.kind] = inventory.get(job.kind,0) + 1
+		var parts: Dictionary = _parts_at(job.source)
+		parts[job.kind] = parts.get(job.kind,0)+1
 	elif job.mode == "place":
 		_add(job.pos,job.worker,job.kind)
 	else:
@@ -838,13 +925,13 @@ func _finish_step(allow_growth: bool) -> void:
 func can_dismantle(id: int) -> bool:
 	if id <= 0 or id >= nodes.size() or nodes[id].retired:
 		return false
-	if hub_stock.has(id) and _stock_count(hub_stock[id]) > 0:
+	if hub_stock.has(id) and (_stock_count(hub_stock[id]) > 0 or _part_count(hub_parts[id]) > 0):
 		return false
 	for n in nodes:
 		if not n.retired and n.parent == id:
 			return false
 	for job in jobs:
-		if job.worker == id or job.target == id:
+		if job.worker == id or job.target == id or job.source == id:
 			return false
 	return true
 
@@ -864,6 +951,7 @@ func dismantle(id: int) -> bool:
 	n.charge = 0.0
 	n.tasks = [0,0]
 	hub_stock.erase(id)
+	hub_parts.erase(id)
 	occupied.erase(n.pos)
 	spatial.erase(n.pos)
 	radius = 0.0
@@ -883,7 +971,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -897,7 +985,8 @@ func restore(data: Dictionary) -> bool:
 	var old_history: bool = old_security or data.get("version") == 7
 	var old_extractor: bool = old_history or data.get("version") == 8
 	var old_hubs: bool = old_extractor or data.get("version") == 9
-	if (not old_hubs and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_parts: bool = old_hubs or data.get("version") == 10
+	if (not old_parts and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -1056,6 +1145,30 @@ func restore(data: Dictionary) -> bool:
 	for n in incoming:
 		if n.kind == "hub" and not n.retired and not next_hubs.has(n.id):
 			return false
+	var next_parts: Dictionary = {}
+	var next_returned: int = 0
+	var next_returned_parts: int = 0
+	if old_parts:
+		for id in next_hubs:
+			next_parts[id] = {}
+	else:
+		if not data.get("hub_parts") is Dictionary or data.hub_parts.size() != next_hubs.size():
+			return false
+		for field in ["returned","returned_parts"]:
+			if not data.get(field) is int or data[field] < 0:
+				return false
+		next_returned = data.returned
+		next_returned_parts = data.returned_parts
+		for id in data.hub_parts:
+			if not next_hubs.has(id) or not data.hub_parts[id] is Dictionary:
+				return false
+			var local: Dictionary = data.hub_parts[id]
+			for kind in local:
+				if not COST.has(kind) or (kind == "processor_mk2" and next_research.discovered_tick < 0) or not local[kind] is int or local[kind] < 0 or local[kind] > HUB_PART_CAPACITY:
+					return false
+			if _part_count(local) > HUB_PART_CAPACITY:
+				return false
+			next_parts[id] = local.duplicate()
 	var next_inventory: Dictionary = {}
 	var next_jobs: Array = []
 	if not old_inventory:
@@ -1069,41 +1182,65 @@ func restore(data: Dictionary) -> bool:
 		next_inventory = data.inventory.duplicate()
 		var reserved: Dictionary = {}
 		var replacements: Dictionary = {}
-		for job in data.jobs:
+		var validated_jobs: Array = data.jobs.duplicate(true)
+		for job in validated_jobs:
 			if not job is Dictionary or not COST.has(job.get("kind")) or (job.kind == "processor_mk2" and next_research.discovered_tick < 0):
 				return false
-			if not job.get("pos") is Vector2i or not job.get("mode") in ["fabricate","place","replace","supply"]:
+			if not job.get("pos") is Vector2i or not job.get("mode") in ["fabricate","place","replace","supply","return","return_part"]:
 				return false
 			for key in ["worker","target","done","total"]:
 				if not job.get(key) is int:
 					return false
 			if job.worker < 0 or job.worker >= incoming.size() or incoming[job.worker].retired or job.done < 0 or job.done >= job.total:
 				return false
-			if job.mode == "supply":
-				if not next_hubs.has(job.worker) or job.target != -1 or job.pos != incoming[job.worker].pos or job.total != _delivery_duration(job.pos):
+			if old_parts:
+				if job.mode in ["return","return_part"]:
+					return false
+				# Existing pending fabrications retain their original central output.
+				job.source = 0
+			if not job.get("source") is int or (job.source != 0 and not next_hubs.has(job.source)):
+				return false
+			if job.mode in ["return","return_part"]:
+				if job.source != job.worker or not next_hubs.has(job.worker) or job.target != -1 or job.pos != incoming[job.worker].pos or job.total != _delivery_duration(job.pos):
+					return false
+				if job.mode == "return":
+					if job.kind != "hub" or not job.get("cargo") is Array or job.cargo.size() != MATERIALS.size():
+						return false
+					for amount in job.cargo:
+						if not amount is int or amount < 0 or amount > HUB_CAPACITY:
+							return false
+					if _stock_count(job.cargo) <= 0 or _stock_count(job.cargo) > HUB_CAPACITY:
+						return false
+			elif job.mode == "supply":
+				if job.source != 0 or not next_hubs.has(job.worker) or job.target != -1 or job.pos != incoming[job.worker].pos or job.total != _delivery_duration(job.pos):
 					return false
 			elif job.mode == "fabricate":
-				if (job.worker != 0 and not next_hubs.has(job.worker)) or job.target != -1 or job.pos != incoming[job.worker].pos or job.total != FABRICATE_TICKS:
+				if job.source not in [0,job.worker] or (job.worker != 0 and not next_hubs.has(job.worker)) or job.target != -1 or job.pos != incoming[job.worker].pos or job.total != FABRICATE_TICKS:
 					return false
 			elif job.mode == "place":
-				if job.target != -1 or index.has(job.pos) or reserved.has(job.pos) or (job.pos-incoming[job.worker].pos).length_squared() != 1 or job.total != _install_duration(job.pos):
+				if job.target != -1 or index.has(job.pos) or reserved.has(job.pos) or (job.pos-incoming[job.worker].pos).length_squared() != 1 or job.total != _install_duration(job.pos,incoming[job.source].pos):
 					return false
 				reserved[job.pos] = true
 			else:
 				if job.target <= 0 or job.target >= incoming.size() or replacements.has(job.target):
 					return false
 				var target: Dictionary = incoming[job.target]
-				if target.retired or target.parent != job.worker or target.pos != job.pos or not is_processor(target.kind) or not is_processor(job.kind) or target.kind == job.kind or job.total != _install_duration(job.pos):
+				if target.retired or target.parent != job.worker or target.pos != job.pos or not is_processor(target.kind) or not is_processor(job.kind) or target.kind == job.kind or job.total != _install_duration(job.pos,incoming[job.source].pos):
 					return false
 				replacements[job.target] = true
-		next_jobs = data.jobs.duplicate(true)
+		next_jobs = validated_jobs
 	# Recheck combined storage + reserved delivery + possible fab refunds.
 	for id in next_hubs:
 		var committed: int = _stock_count(next_hubs[id])
+		var part_committed: int = _part_count(next_parts[id])
 		for job in next_jobs:
 			if job.worker == id and (job.mode == "supply" or (job.mode == "fabricate" and job.done == 0)):
 				committed += _material_count(COST[job.kind])
-		if committed > HUB_CAPACITY:
+			elif job.worker == id and job.mode == "return":
+				committed += _stock_count(job.cargo)
+			if job.source == id and job.mode in ["fabricate","place","replace","return_part"]:
+				part_committed += 1
+		if committed > HUB_CAPACITY or part_committed > HUB_PART_CAPACITY:
 			return false
 	var next_outbreak: Dictionary = OUTBREAK_START.duplicate()
 	if not old_immune:
@@ -1165,6 +1302,9 @@ func restore(data: Dictionary) -> bool:
 	research = next_research
 	inventory = next_inventory
 	hub_stock = next_hubs
+	hub_parts = next_parts
+	returned_total = next_returned
+	returned_parts = next_returned_parts
 	delivered_total = next_delivered
 	jobs = next_jobs
 	outbreak = next_outbreak

@@ -568,7 +568,15 @@ func _initialize() -> void:
 		logistics.step(false)
 		var energy_ledger: Dictionary = logistics.power
 		check(absf(energy_ledger.generated+energy_ledger.stored_before-energy_ledger.used-energy_ledger.lost-energy_ledger.unused-energy_ledger.stored_after)<0.00001,"Regional manufacturing energy conserved")
-	check(logistics.jobs.is_empty() and logistics.inventory.get("processor",0) == 1,"Hub manufactures finished part")
+	check(logistics.jobs.is_empty() and logistics.hub_parts[1].get("processor",0) == 1 and logistics.inventory.get("processor",0) == 0,"Hub manufactures local finished part")
+	check(not logistics.can_dismantle(1),"Stocked finished part protects hub")
+	check(logistics.queue_return_part("processor",1),"Return part reserves local inventory")
+	check(logistics.hub_parts[1]["processor"] == 0 and logistics.inventory.get("processor",0) == 0,"Part unavailable in transit")
+	check(logistics.cancel_job(0) and logistics.hub_parts[1]["processor"] == 1,"Return cancellation restores part")
+	check(logistics.queue_return_part("processor",1),"Requeue part return")
+	for i in range(Model._delivery_duration(Vector2i.RIGHT)):
+		logistics.step(false)
+	check(logistics.inventory.get("processor",0) == 1 and logistics.returned_parts == 1,"Part delivered to core exactly once")
 	check(logistics.can_dismantle(1),"Empty unreserved hub may be dismantled")
 	var warehouse = Model.new(8)
 	warehouse._add(Vector2i.RIGHT,0,"hub")
@@ -588,6 +596,50 @@ func _initialize() -> void:
 	v9.erase("hub_stock")
 	v9.erase("delivered")
 	check(restored.restore(v9) and restored.hub_stock.is_empty() and restored.delivered_total == 0,"v9 migration initializes regional logistics")
+	# Reverse raw cargo and installation supply source reservation.
+	var regional = Model.new(123)
+	regional._add(Vector2i.RIGHT,0,"hub")
+	regional._add(Vector2i(2,0),1,"processor")
+	regional.hub_stock[1] = [4,3,1,2,0,0,0]
+	var before_return: int = regional.stock[0]
+	check(regional.queue_return(1),"Return all hub raw materials")
+	check(regional.hub_committed(1) == 10 and regional.hub_stock[1][0] == 0,"In-transit return reserves refund space")
+	check(regional.cancel_job(0) and regional.hub_stock[1][0] == 4,"Return cargo cancellation preserves stock")
+	check(regional.queue_return(1),"Requeue raw return")
+	for i in range(Model._delivery_duration(Vector2i.RIGHT)):
+		regional.step(false)
+	check(regional.returned_total == 10 and regional.hub_stock[1][0] == 0 and regional.stock[0] >= before_return+4,"Return delivers reserved raw cargo")
+	regional.inventory["resistor"] = 1
+	regional.hub_parts[1]["resistor"] = 1
+	check(regional.nearest_part_source("resistor",Vector2i(3,0)) == 1,"Nearest stocked hub preferred")
+	check(regional.nearest_part_source("resistor",Vector2i.ZERO) == 0,"Core preferred when nearest")
+	check(regional.queue_install("resistor",2),"Installation reserves regional finished part")
+	check(regional.jobs[0].source == 1 and regional.hub_parts[1]["resistor"] == 0 and regional.inventory["resistor"] == 1,"Regional part consumed once from chosen source")
+	check(regional.jobs[0].total == Model._install_duration(Vector2i(3,0),Vector2i.RIGHT),"Local distance determines installation duration")
+	check(regional.hub_parts_committed(1) == 1,"Reserved part retains refund capacity")
+	check(restored.restore(regional.snapshot()),"Regional installation source persists")
+	check(regional.cancel_job(0) and regional.hub_parts[1]["resistor"] == 1,"Cancelled installation returns to origin")
+	regional.hub_parts[1]["resistor"] = Model.HUB_PART_CAPACITY
+	regional.hub_stock[1] = [4,3,1,0,0,0,0]
+	check(not regional.queue_fabrication("processor",1),"Finished warehouse capacity protects pending output")
+	check(regional.queue_return_part("resistor",1),"Part return can free space after delivery")
+	check(not regional.queue_fabrication("processor",1),"Undelivered return reserves refund capacity")
+	var invalid_parts = regional.snapshot()
+	invalid_parts.hub_parts[1]["resistor"] = Model.HUB_PART_CAPACITY
+	check(not restored.restore(invalid_parts),"Overcommitted part warehouse rejected")
+	var legacy_hub = Model.new(62)
+	legacy_hub._add(Vector2i.RIGHT,0,"hub")
+	legacy_hub.hub_stock[1] = [4,3,1,0,0,0,0]
+	check(legacy_hub.queue_fabrication("processor",1),"Legacy pending fabrication fixture")
+	var v10 = legacy_hub.snapshot()
+	v10.version = 10
+	for field in ["hub_parts","returned","returned_parts"]:
+		v10.erase(field)
+	v10.jobs[0].erase("source")
+	check(restored.restore(v10) and restored.jobs[0].source == 0 and restored.hub_parts[1].is_empty(),"v10 preserves central output for pending regional fabrication")
+	for i in range(Model.FABRICATE_TICKS):
+		restored.step(false)
+	check(restored.inventory.get("processor",0) == 1,"Migrated pending fabrication completes to original inventory")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")
