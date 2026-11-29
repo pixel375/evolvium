@@ -9,6 +9,9 @@ func _run() -> void:
 		if arg.is_valid_int():
 			target = clampi(int(arg),1000,100000)
 	var sim = Model.new(2026)
+	if "--no-growth-learning" in OS.get_cmdline_user_args():
+		sim.growth_learning_enabled = false
+	print("Endurance construction learning=",sim.growth_learning_enabled)
 	var start: int = Time.get_ticks_usec()
 	for i in range(target):
 		sim.step()

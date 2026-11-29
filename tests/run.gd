@@ -1219,6 +1219,47 @@ func _initialize() -> void:
 	cached_signal.power_phase = 2
 	var cached_target: int = cached_signal._queue_tasks(cached_signal.nodes[0],1)
 	check(cached_target == 1 and cached_signal._complete_tasks(cached_signal.nodes[0],2,cached_target) == 1 and cached_signal.signal_pending[0] == Vector2i(0,1),"Reuse exact current addressed target")
+	# A powered but inactive design is not rewarded as useful output.
+	var activity = Model.new(651)
+	check(not activity._deployment_active("processor",0,false,0.0,0.0,0.0,0.0,false,false,0.0,0.0),"Idle processor has no activity")
+	check(activity._deployment_active("processor",1,false,0.0,0.0,0.0,0.0,false,false,0.0,0.0),"Completed computation counts")
+	check(not activity._deployment_active("extractor",0,false,0.0,0.0,0.0,0.0,false,false,0.0,0.0),"Empty extraction not productive")
+	check(activity._deployment_active("extractor",0,true,0.0,0.0,0.0,0.0,false,false,0.0,0.0),"Actual ore collected")
+	check(not activity._deployment_active("generator",0,false,6.0,0.0,0.0,0.0,false,false,0.0,0.0),"Unused generation not counted as delivered")
+	check(activity._deployment_active("generator",0,false,6.0,3.0,0.0,0.0,false,false,0.0,0.0),"Actual delivered generation")
+	check(activity._deployment_active("battery",0,false,0.0,1.0,5.0,4.0,false,false,0.0,0.0),"Actual storage discharge into link")
+	activity._add(Vector2i.RIGHT,0,"processor")
+	activity._start_growth_trial(1)
+	for i in range(60):
+		activity.step(false)
+	check(activity.growth_experience.has("processor") and activity.growth_experience.processor.activity_count == 1 and activity.growth_experience.processor.activity_sum > 0.0,"Real power ticks accumulate measured activity")
+	var activity_copy = Model.new(0)
+	check(activity_copy.restore(activity.snapshot()) and activity_copy.snapshot() == activity.snapshot(),"Activity evidence persists")
+	var bad_activity = activity.snapshot()
+	bad_activity.growth_experience.processor.activity_sum = 2.0
+	check(not restored.restore(bad_activity),"Reject impossible activity ratio")
+	var old_v21 = activity.snapshot()
+	old_v21.version = 21
+	old_v21.erase("growth_learning_enabled")
+	for record in old_v21.growth_experience.values():
+		record.erase("activity_count")
+		record.erase("activity_sum")
+	check(restored.restore(old_v21) and restored.growth_experience.processor.activity_count == 0 and restored.growth_experience.processor.count == 1,"v21 preserves reliability without inventing activity")
+	activity.growth_experience["processor"] = {"count":4,"sum":4.0,"activity_count":4,"activity_sum":0.0}
+	check(activity.growth_prior("processor") < 0.0,"Reliable but inactive design receives negative preference")
+	activity.growth_learning_enabled = false
+	check(activity.growth_prior("processor") == 0.0,"Control mode suppresses preference but retains observations")
+	check(restored.restore(activity.snapshot()) and not restored.growth_learning_enabled,"Control choice persists")
+	# Paired seed tests report outcomes, not assumed superiority.
+	for study_seed in [11,29]:
+		var learned_growth = Model.new(study_seed)
+		var fixed_growth = Model.new(study_seed)
+		fixed_growth.growth_learning_enabled = false
+		for i in range(600):
+			learned_growth.step()
+			fixed_growth.step()
+		check(learned_growth.growth_experience.size() > 0 and fixed_growth.growth_experience.size() > 0,"Both arms collect real deployment observations")
+		print("Growth policy comparison seed ",study_seed,": learned nodes=",learned_growth.occupied.size()," work=",learned_growth.work_total," Cu=",learned_growth.stock[0]," control nodes=",fixed_growth.occupied.size()," work=",fixed_growth.work_total," Cu=",fixed_growth.stock[0])
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

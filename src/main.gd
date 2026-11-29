@@ -46,6 +46,7 @@ var infection_picker: Choice
 var mutation_button: Button
 var care_button: Button
 var sharing_button: Button
+var growth_learning_button: Button
 var slot_picker: Choice
 var active_slot: int = 0
 var allow_autosave: bool = true
@@ -258,6 +259,7 @@ func _ready() -> void:
 	mutation_button = _button(lab,"Variation off",_toggle_mutation)
 	care_button = _button(lab,"Adaptive care off",_toggle_care)
 	sharing_button = _button(lab,"Peer learning off",_toggle_sharing)
+	growth_learning_button = _button(lab,"Construction learning on",_toggle_growth_learning)
 	_label(lab).text = "Clone Main before destructive experiments. Select a chip in the circuit first."
 	var data = _page("Data")
 	_section(data,"RECENT GROWTH")
@@ -992,6 +994,11 @@ func _toggle_mutation() -> void:
 		model.mutation_enabled = not model.mutation_enabled
 		status.text = "Fictional variation enabled" if model.mutation_enabled else "New variation disabled; existing variants remain"
 
+func _toggle_growth_learning() -> void:
+	if _at_boundary():
+		model.growth_learning_enabled = not model.growth_learning_enabled
+		status.text = "Construction preference enabled" if model.growth_learning_enabled else "Construction preference disabled; observations retained"
+
 func _toggle_sharing() -> void:
 	if _at_boundary():
 		model.sharing_enabled = not model.sharing_enabled
@@ -1174,13 +1181,16 @@ func _refresh() -> void:
 		for kind in Model.COST:
 			if model.growth_experience.has(kind):
 				var record: Dictionary = model.growth_experience[kind]
-				details.text += "\n%s: %.0f%% powered/healthy (%d trials)" % [Items.NAMES[kind],100.0*record.sum/float(record.count),record.count]
+				details.text += "\n%s: %.0f%% reliable (%d trials)" % [Items.NAMES[kind],100.0*record.sum/float(record.count),record.count]
+				if record.activity_count > 0:
+					details.text += " · %.0f%% active (%d)" % [100.0*record.activity_sum/float(record.activity_count),record.activity_count]
 	if tabs.current_tab == 3:
 		_refresh_catalog()
 		_refresh_history()
 	mutation_button.text = "Variation on" if model.mutation_enabled else "Variation off"
 	care_button.text = "Adaptive care on" if model.adaptive_care else "Adaptive care off"
 	sharing_button.text = "Peer learning on" if model.sharing_enabled else "Peer learning off"
+	growth_learning_button.text = "Construction learning on" if model.growth_learning_enabled else "Construction learning off"
 	var chosen: String = chosen_kind
 	if tabs.current_tab == 1:
 		_refresh_workshop()
