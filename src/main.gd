@@ -3,6 +3,8 @@ extends Node2D
 const Model = preload("res://src/organism.gd")
 const Storage = preload("res://src/storage.gd")
 const CELL = 38.0
+const Spatial = preload("res://src/spatial_index.gd")
+const OVERVIEW_ZOOM = 0.12
 var model = Model.new()
 var camera: Camera2D
 var hud: Label
@@ -43,6 +45,10 @@ var discovery_label: Label
 var save_requested: bool = false
 var last_tick_ms: float = 0.0
 var tick_cpu_us: int = 0
+var render_elapsed: float = 0.0
+var draw_ms: float = 0.0
+var drawn_items: int = 0
+var overview_mode: bool = false
 
 func _ready() -> void:
 	var fresh = Model.new(int(Time.get_unix_time_from_system()))
@@ -348,6 +354,7 @@ func _process(delta: float) -> void:
 		camera.zoom = camera.zoom.lerp(Vector2.ONE*target,minf(delta*2.0,1.0))
 	autosave += delta
 	ui_elapsed += delta
+	render_elapsed += delta
 	if not model.step_pending:
 		if (autosave >= 30.0 or save_requested) and allow_autosave:
 			autosave = 0.0
@@ -355,7 +362,10 @@ func _process(delta: float) -> void:
 		if ui_elapsed >= 0.2 or resumed:
 			ui_elapsed = 0.0
 			_refresh()
-		queue_redraw()
+		var interval: float = 0.10 if camera.zoom.x < OVERVIEW_ZOOM and overlay == 0 else 1.0/30.0
+		if render_elapsed >= interval or resumed:
+			render_elapsed = 0.0
+			queue_redraw()
 
 func _refresh() -> void:
 	hud.text = "Tick %d  |  Components %d  |  Bits %d\nCu %d  Si %d  Al %d  |  Work %d  |  Repairs %d\n%s  %.0fx  |  %s" % [
@@ -363,7 +373,8 @@ func _refresh() -> void:
 		model.work_total,model.repairs,"Paused" if paused else "Running",speed,
 		model.events[0] if not model.events.is_empty() else "Core awakened"]
 	hud.text += "\nFe %d C %d Co %d Ni %d | %.1f ticks/s%s" % [model.stock[3],model.stock[4],model.stock[5],model.stock[6],measured_tps," MAX" if max_mode else ""]
-	hud.text += "\nLast tick CPU %.2f ms" % last_tick_ms
+	hud.text += "\nLast tick CPU %.2f ms | Draw CPU %.2f ms" % [last_tick_ms,draw_ms]
+	hud.text += "\nRendered %d %s" % [drawn_items,"density tiles (zoom in for chips)" if overview_mode else "components"]
 	hud.text += "\nPower %.1f generated | %.1f used | %.1f stored" % [model.power.generated,model.power.used,model.power.stored_after]
 	hud.text += "\nSlot: %s | Blueprints: %d | MK II: %d/%d trials" % [slot_picker.get_item_text(active_slot),Model.COST.size() if model.blueprint_unlocked("processor_mk2") else Model.COST.size()-1, model.research.trial_samples, Model.RESEARCH_SAMPLES]
 	hud.text += "\nProspected %d (extractor %d) | Failover %d" % [model.prospect_total,model.extractor_total,model.reroutes]
@@ -434,9 +445,19 @@ func _draw() -> void:
 		return
 	var half: Vector2 = get_viewport_rect().size / camera.zoom / 2.0 + Vector2.ONE*CELL*2
 	var visible_rect = Rect2(camera.position-half,half*2.0)
+	var start: int = Time.get_ticks_usec()
+	drawn_items = 0
 	var detail: bool = camera.zoom.x > 0.25
+	# Expand by a cell so cardinal links entering the view are included.
+	var lo: Vector2i = Vector2i((visible_rect.position/CELL).floor())-Vector2i.ONE
+	var hi: Vector2i = Vector2i((visible_rect.end/CELL).ceil())+Vector2i.ONE
+	overview_mode = camera.zoom.x < OVERVIEW_ZOOM and overlay == 0
+	if overview_mode:
+		_draw_density(lo,hi)
+		draw_ms = float(Time.get_ticks_usec()-start)/1000.0
+		return
 	if overlay == 4:
-		for pos in model.deposits:
+		for pos in model.deposit_spatial.positions(lo,hi):
 			if model.occupied.has(pos):
 				continue
 			var point: Vector2 = Vector2(pos)*CELL
@@ -449,9 +470,8 @@ func _draw() -> void:
 		if job.mode == "place":
 			var marker: Vector2 = Vector2(job.pos)*CELL
 			draw_rect(Rect2(marker-Vector2(9,9),Vector2(18,18)),Color("#ffcf66"),false,1.5)
-	for n in model.nodes:
-		if n.retired:
-			continue
+	for id in model.spatial.query(lo,hi):
+		var n: Dictionary = model.nodes[id]
 		var p: Vector2 = Vector2(n.pos)*CELL
 		if n.parent >= 0:
 			var q: Vector2 = Vector2(model.nodes[n.parent].pos)*CELL
@@ -462,6 +482,7 @@ func _draw() -> void:
 					draw_circle(q.lerp(p,fmod(elapsed*0.7+float(n.id)*0.17,1.0)),2.1,Color("#86ffeb"))
 		if not visible_rect.has_point(p):
 			continue
+		drawn_items += 1
 		var color = Color("#30b4bd")
 		match n.kind:
 			"core": color = Color("#79ffe3")
@@ -490,12 +511,33 @@ func _draw() -> void:
 			color = Color("#8c3c42")
 		var size: float = 25.0 if n.kind == "core" else 13.0
 		var rect = Rect2(p-Vector2.ONE*size/2.0,Vector2.ONE*size)
-		draw_rect(rect,color.darkened(0.70))
-		draw_rect(rect,color,false,1.4)
+		if detail:
+			draw_rect(rect,color.darkened(0.70))
+			draw_rect(rect,color,false,1.4)
+		else:
+			draw_rect(rect,color)
 		if detail:
 			draw_rect(rect.grow(-3.0),color.darkened(0.35))
 		if selected == n.id:
 			draw_rect(rect.grow(4.0),Color("#ffcf66"),false,2.0)
+
+	draw_ms = float(Time.get_ticks_usec()-start)/1000.0
+
+func _draw_density(lo: Vector2i, hi: Vector2i) -> void:
+	# One tile per occupied spatial chunk. Density is exact for the full
+	# chunk, not a claim about power or health; overlays retain detail.
+	var span: float = float(Spatial.SIDE)*CELL
+	for key in model.spatial.visible_keys(lo,hi):
+		var amount: int = model.spatial.buckets[key].size()
+		var density: float = float(amount)/float(Spatial.SIDE*Spatial.SIDE)
+		var tint: Color = Color("#12363b").lerp(Color("#65ffe2"),sqrt(density))
+		var origin: Vector2 = Vector2(key)*span-Vector2.ONE*CELL*0.5
+		draw_rect(Rect2(origin,Vector2.ONE*span).grow(-CELL*0.1),tint)
+		drawn_items += 1
+	# Keep the origin and selected component identifiable even in overview.
+	draw_circle(Vector2.ZERO,maxf(10.0,3.0/camera.zoom.x),Color("#bcfff3"))
+	if selected >= 0 and selected < model.nodes.size() and not model.nodes[selected].retired:
+		draw_circle(Vector2(model.nodes[selected].pos)*CELL,maxf(10.0,3.0/camera.zoom.x),Color("#ffcf66"),false,2.0/camera.zoom.x)
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST and is_instance_valid(status) and allow_autosave:

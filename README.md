@@ -29,3 +29,5 @@ When basic materials run low, powered components can prospect adjacent finite su
 The extractor extends finite surface prospecting to Manhattan distance two at a higher energy cost. The Catalog panel lists recipes, inventory and MK II discovery provenance. Simulation scratch buffers are reused; the HUD updates five times per second.
 
 Simulation ticks can span multiple frames under the selected performance budget. Pause completes the current tick, saves wait for a completed tick, and model-changing actions may need retrying at a boundary. This is cooperative scheduling, not multithreading; large renders and saves can still stall.
+
+Circuit rendering uses sparse 16-cell chunks; zoomed-out Circuit view shows density tiles (zoom in to see chips). Other overlays retain individual component detail. HUD reports rendered items and CPU draw submission time, not GPU frame time.

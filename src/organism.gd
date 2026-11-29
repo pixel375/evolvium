@@ -2,6 +2,7 @@ extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
 const VERSION = 9
+const Spatial = preload("res://src/spatial_index.gd")
 const EXTRACTOR_ENERGY = 0.8
 const EXTRACTOR_RANGE = [Vector2i(2,0),Vector2i(-2,0),Vector2i(0,2),Vector2i(0,-2),Vector2i(1,1),Vector2i(1,-1),Vector2i(-1,1),Vector2i(-1,-1)]
 const PROSPECT_ENERGY = 0.45
@@ -43,6 +44,8 @@ var bits: int = 150
 var stock: Array = START_STOCK.duplicate()
 var nodes: Array = []
 var occupied: Dictionary = {}
+var spatial = Spatial.new()
+var deposit_spatial = Spatial.new()
 var deposits: Dictionary = {}
 var deep_deposits: Dictionary = {}
 var events: Array = []
@@ -90,6 +93,7 @@ func _add(pos: Vector2i, parent: int, kind: String) -> void:
 			if nodes[parent].trials[i] >= 3:
 				nodes[id].policy[i] = nodes[parent].policy[i] * 0.75
 	occupied[pos] = id
+	spatial.put(pos,id)
 	radius = maxf(radius, Vector2(pos).length())
 
 func _log(message: String) -> void:
@@ -275,6 +279,7 @@ func _mine(pos: Vector2i) -> void:
 	# Stable, finite deposits sampled only when a location is reached.
 	if not deposits.has(pos):
 		deposits[pos] = _surface_vein(pos)
+		deposit_spatial.put(pos,0)
 	var deposit: Array = deposits[pos]
 	if deposit[1] > 0:
 		deposit[1] -= 1
@@ -792,6 +797,7 @@ func dismantle(id: int) -> bool:
 	n.charge = 0.0
 	n.tasks = [0,0]
 	occupied.erase(n.pos)
+	spatial.erase(n.pos)
 	radius = 0.0
 	for pos in occupied:
 		radius = maxf(radius,Vector2(pos).length())
@@ -1064,5 +1070,11 @@ func restore(data: Dictionary) -> bool:
 	reroutes = next_reroutes
 	extractor_total = next_extractor
 	occupied = index
+	spatial.clear()
+	for pos in occupied:
+		spatial.put(pos,occupied[pos])
+	deposit_spatial.clear()
+	for pos in deposits:
+		deposit_spatial.put(pos,0)
 	radius = bound
 	return true

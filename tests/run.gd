@@ -500,6 +500,44 @@ func _initialize() -> void:
 	check(Storage.write(sliced_sim,boundary_path) == OK,"Completed tick can be saved")
 	for suffix in ["",".bak",".tmp",".bak.tmp"]:
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(boundary_path+suffix))
+	# Sparse spatial index correctness, including negative chunk boundaries.
+	var Spatial = preload("res://src/spatial_index.gd")
+	var grid_index = Spatial.new()
+	grid_index.put(Vector2i(-16,-1),1)
+	grid_index.put(Vector2i(-17,0),2)
+	grid_index.put(Vector2i(0,0),3)
+	grid_index.put(Vector2i(16,16),4)
+	check(Spatial.key_for(Vector2i(-1,-17)) == Vector2i(-1,-2),"Negative spatial coordinates floor correctly")
+	var nearby: Array = grid_index.query(Vector2i(-16,-1),Vector2i.ZERO)
+	nearby.sort()
+	check(nearby == [1,3],"Exact viewport query across chunk boundary")
+	check(grid_index.query(Vector2i(1000,1000),Vector2i(1100,1100)).is_empty(),"Empty view returns no items")
+	check(grid_index.query(Vector2i(-100000,-100000),Vector2i(100000,100000)).size() == 4,"Sparse large view avoids empty grid enumeration")
+	grid_index.erase(Vector2i(-17,0))
+	check(not grid_index.buckets.has(Vector2i(-2,0)),"Empty chunks removed")
+	var indexed = Model.new(12)
+	indexed._add(Vector2i.LEFT,0,"processor")
+	indexed._mine(Vector2i(-17,0))
+	check(indexed.deposit_spatial.positions(Vector2i(-20,-2),Vector2i(-15,2)) == [Vector2i(-17,0)],"Deposit index tracks discovery")
+	check(indexed.dismantle(1),"Indexed leaf removed")
+	indexed._add(Vector2i.LEFT,0,"capacitor")
+	check(indexed.spatial.query(Vector2i.LEFT,Vector2i.LEFT) == [2],"Index excludes retired ID and includes reused position")
+	check(restored.restore(indexed.snapshot()),"Indexed save restore")
+	check(restored.spatial.query(Vector2i.LEFT,Vector2i.LEFT) == [2],"Derived index rebuilt on restore")
+	check(restored.deposit_spatial.positions(Vector2i(-20,-2),Vector2i(-15,2)) == [Vector2i(-17,0)],"Deposit index rebuilt")
+	var viewport_model = Model.new(53)
+	for i in range(1,10000):
+		var x: int = i%100
+		var y: int = floori(float(i)/100)
+		viewport_model._add(Vector2i(x,y),i-1 if x>0 else i-100,"processor")
+	var query_start: int = Time.get_ticks_usec()
+	var visible: Array = []
+	for i in range(100):
+		visible = viewport_model.spatial.query(Vector2i(20,20),Vector2i(39,39))
+	var query_time: int = Time.get_ticks_usec()-query_start
+	check(visible.size() == 400,"Viewport returns 400 of 10000 components")
+	check(viewport_model.spatial.visible_keys(Vector2i.ZERO,Vector2i(99,99)).size() == 49,"10000 dense components summarized into 49 chunks")
+	print("Spatial benchmark: nodes=10000 visible=",visible.size()," queries=100 elapsed_us=",query_time," overview_chunks=49")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")
