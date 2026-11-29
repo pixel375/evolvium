@@ -597,8 +597,11 @@ func _refresh() -> void:
 	for i in range(speed_buttons.size()):
 		speed_buttons[i].set_pressed_no_signal((max_mode and i == 3) or (not max_mode and i < 3 and speed == [1.0,4.0,16.0][i]))
 	hud.text = "Tick %d · %d components\nBits %d · Work %d\nCu %d   Si %d   Al %d\nFe %d   C %d   Co %d   Ni %d\nPower %.1f generated / %.1f used\nStored %.1f · Infected %d" % [model.tick,model.occupied.size(),model.bits,model.work_total,model.stock[0],model.stock[1],model.stock[2],model.stock[3],model.stock[4],model.stock[5],model.stock[6],model.power.generated,model.power.used,model.power.stored_after,model.infected_count()]
-	growth_status.text = "Copper scarce · %d constrained ticks\nEmergency surveys %d · Reclaimed leaves %d" % [model.copper_drought,model.emergency_surveys,model.reclaimed_leaves] if model.stock[0] <= Model.REPAIR_COPPER else "Copper available · Surveys %d · Reclaimed %d" % [model.emergency_surveys,model.reclaimed_leaves]
+	growth_status.text = "Copper pressure %d · Surveys %d · Reclaimed %d" % [model.copper_drought,model.emergency_surveys,model.reclaimed_leaves]
+	growth_status.text += "\nTreasury target %d Bits · %s" % [model.treasury_target(),"Issuance paused (balance retained)" if model.bits >= model.treasury_target() else "Issuing for completed work"]
+	growth_status.text += "\nPreventive services %d" % model.service_total
 	details.text = "Tick CPU %.2f ms · Draw CPU %.2f ms\nRendered %d · Repairs %d\nProspected %d · Reroutes %d\nHubs %d · Auto orders %d\nPower plans %d · Built %d\nDetected %d · Recovered %d\nVariants %d · Extra care %d\nPeer lessons %d/%d" % [last_tick_ms,draw_ms,drawn_items,model.repairs,model.prospect_total,model.reroutes,model.hub_stock.size(),model.auto_orders,model.power_regions.size(),model.power_builds,model.outbreak.detected,model.outbreak.recovered,model.mutation_total,model.intensive_total,model.peer_learned,model.peer_sent]
+	details.text += "\nUnissued work rewards %d · Preventive services %d" % [model.withheld_bits,model.service_total]
 	if tabs.current_tab == 3:
 		_refresh_catalog()
 		_refresh_history()

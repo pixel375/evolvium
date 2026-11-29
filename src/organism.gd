@@ -1,7 +1,14 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 17
+const VERSION = 18
+const TREASURY_BASE = 150
+const TREASURY_PER_CHIP = 8
+const SERVICE_INTERVAL = 30
+const SERVICE_BITS = 1
+const SERVICE_ENERGY = 0.2
+const SERVICE_HEALTH = 0.5
+const COPPER_PRESSURE = 8
 const SCARCITY_WAIT = 120
 const RECLAIM_MIN_AGE = 300
 const EMERGENCY_SURVEY_INTERVAL = 30
@@ -124,6 +131,8 @@ var extractor_total: int = 0
 var copper_drought: int = 0
 var emergency_surveys: int = 0
 var reclaimed_leaves: int = 0
+var withheld_bits: int = 0
+var service_total: int = 0
 var emergency_survey_id: int = -1
 # Transient cooperative tick state; never serialized mid-tick.
 var step_pending: bool = false
@@ -683,8 +692,14 @@ func _queue_tasks(n: Dictionary, live_children: int) -> void:
 	# Periodic diagnostics and local signal checking are distinct, bounded jobs.
 	if (tick + int(n.id)) % 3 == 0:
 		n.tasks[0] = mini(TASK_CAP, n.tasks[0] + 1)
-	if live_children > 0 or n.parent >= 0:
+	# A severed/dead upstream link is not recurring signal-check demand.
+	if live_children > 0 or (n.parent >= 0 and nodes[n.parent].health > 0.0):
 		n.tasks[1] = mini(TASK_CAP, n.tasks[1] + 1)
+
+# Treasury target bounds new issuance, never confiscates existing
+# balances. Completed jobs remain useful work even without a Bit reward.
+func treasury_target() -> int:
+	return TREASURY_BASE+TREASURY_PER_CHIP*occupied.size()
 
 func _complete_tasks(n: Dictionary, capacity: int) -> int:
 	var done: int = 0
@@ -697,7 +712,9 @@ func _complete_tasks(n: Dictionary, capacity: int) -> int:
 		done += 1
 	n.work += done
 	work_total += done
-	bits += done
+	var issued: int = mini(done,maxi(0,treasury_target()-bits))
+	bits += issued
+	withheld_bits += done-issued
 	return done
 
 # A bounded, predefined design experiment: standard and prototype efficient
@@ -880,6 +897,18 @@ func _battery_exchange(n: Dictionary, remaining: float) -> Array:
 		loss = withdrawn*(1.0-BATTERY_EFFICIENCY)
 	return [remaining,loss]
 
+# Preventive service repairs measurable minor wear; it is not a tax.
+# Completely failed parts still require the ordinary material repair.
+func _service(n: Dictionary, remaining: float) -> float:
+	if n.health <= 0.0 or n.health > 100.0-SERVICE_HEALTH or n.infection != 0 or n.isolated or n.heat >= 38.0:
+		return 0.0
+	if (tick+n.id)%SERVICE_INTERVAL != 0 or bits < REPAIR_BITS+SERVICE_BITS or remaining < SERVICE_ENERGY:
+		return 0.0
+	bits -= SERVICE_BITS
+	n.health = minf(100.0,n.health+SERVICE_HEALTH)
+	service_total += 1
+	return SERVICE_ENERGY
+
 func _power_begin(adaptive: bool, allow_research: bool, allow_prospect: bool) -> void:
 	peer_pending.clear()
 	emergency_survey_id = _emergency_candidate() if allow_prospect else -1
@@ -1034,6 +1063,9 @@ func _power_advance(limit: int) -> bool:
 			remaining -= SURVEY_ENERGY
 			used += SURVEY_ENERGY
 			emergency_surveys += 1
+		var service_cost: float = _service(n,remaining)
+		remaining -= service_cost
+		used += service_cost
 		var build_cost: float = 0.0 if n.isolated else _construction_energy(id,remaining)
 		remaining -= build_cost
 		used += build_cost
@@ -1262,8 +1294,10 @@ func _finish_step(allow_growth: bool) -> void:
 	_finish_construction()
 	_outbreak_finish()
 	if allow_growth:
-		copper_drought = copper_drought+1 if stock[0] <= REPAIR_COPPER else 0
-		if copper_drought >= SCARCITY_WAIT and tick % SCARCITY_WAIT == 0:
+		# A brief recovery does not erase a persistent shortage. Count
+		# pressure up on low stock, down otherwise; bound it by elapsed time.
+		copper_drought = copper_drought+1 if stock[0] <= COPPER_PRESSURE else maxi(0,copper_drought-1)
+		if copper_drought >= SCARCITY_WAIT and stock[0] <= REPAIR_COPPER and tick % SCARCITY_WAIT == 0:
 			_reclaim_dormant_leaf()
 		_plan_power()
 	if allow_growth and tick % AUTO_INTERVAL == 0:
@@ -1369,7 +1403,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -1390,7 +1424,8 @@ func restore(data: Dictionary) -> bool:
 	var old_evolution: bool = old_planning or data.get("version") == 14
 	var old_sharing: bool = old_evolution or data.get("version") == 15
 	var old_scarcity: bool = old_sharing or data.get("version") == 16
-	if (not old_scarcity and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_economy: bool = old_scarcity or data.get("version") == 17
+	if (not old_economy and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -1793,6 +1828,16 @@ func restore(data: Dictionary) -> bool:
 		next_drought = data.copper_drought
 		next_emergency = data.emergency_surveys
 		next_reclaimed = data.reclaimed_leaves
+	var next_withheld: int = 0
+	var next_service: int = 0
+	if not old_economy:
+		for field in ["withheld_bits","service_total"]:
+			if not data.get(field) is int or data[field] < 0:
+				return false
+		if data.withheld_bits > data.work:
+			return false
+		next_withheld = data.withheld_bits
+		next_service = data.service_total
 	seed_value = data.seed
 	rng.seed = seed_value
 	rng.state = data.rng
@@ -1827,6 +1872,8 @@ func restore(data: Dictionary) -> bool:
 	copper_drought = next_drought
 	emergency_surveys = next_emergency
 	reclaimed_leaves = next_reclaimed
+	withheld_bits = next_withheld
+	service_total = next_service
 	emergency_survey_id = -1
 	returned_total = next_returned
 	returned_parts = next_returned_parts

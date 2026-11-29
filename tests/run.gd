@@ -1017,6 +1017,55 @@ func _initialize() -> void:
 	charged_mine.tick = 3
 	charged_mine._power_tick(false,false)
 	check(is_equal_approx(charged_mine.power.used-empty_mine.power.used,0.25),"Exhausted site no longer wastes mining energy")
+	# Bounded treasury, genuine work, and paid service.
+	var economy = Model.new(88)
+	economy.bits = economy.treasury_target()-1
+	economy.nodes[0].tasks = [1,1]
+	var before_work: int = economy.work_total
+	check(economy._complete_tasks(economy.nodes[0],2) == 2 and economy.work_total == before_work+2,"Work still completes at treasury target")
+	check(economy.bits == economy.treasury_target() and economy.withheld_bits == 1,"Issue only available treasury headroom")
+	economy.bits = 3105760
+	economy.nodes[0].tasks = [1,0]
+	economy._complete_tasks(economy.nodes[0],1)
+	check(economy.bits == 3105760 and economy.withheld_bits == 2,"Legacy high balances never confiscated or inflated")
+	economy.bits = economy.treasury_target()-2
+	economy.nodes[0].tasks = [1,0]
+	economy._complete_tasks(economy.nodes[0],1)
+	check(economy.bits == economy.treasury_target()-1,"Spending reopens reward headroom")
+	economy._add(Vector2i.RIGHT,0,"processor")
+	economy._add(Vector2i(2,0),1,"processor")
+	economy.damage(1)
+	economy.tick = 1
+	economy._queue_tasks(economy.nodes[2],0)
+	check(economy.nodes[2].tasks[1] == 0,"Failed upstream link creates no recurring signal job")
+	economy.nodes[2].health = 90.0
+	economy.tick = 28
+	var before_service_bits: int = economy.bits
+	check(is_zero_approx(economy._service(economy.nodes[2],0.1)),"Service requires available energy")
+	check(is_equal_approx(economy._service(economy.nodes[2],1.0),Model.SERVICE_ENERGY),"Preventive service pays energy")
+	check(economy.nodes[2].health == 90.5 and economy.bits == before_service_bits-Model.SERVICE_BITS and economy.service_total == 1,"Actual minor wear restored for Bits")
+	economy.bits = Model.REPAIR_BITS
+	check(is_zero_approx(economy._service(economy.nodes[2],1.0)) and economy.bits == Model.REPAIR_BITS,"Service preserves emergency reserve")
+	check(restored.restore(economy.snapshot()) and restored.snapshot() == economy.snapshot(),"Economy counters persist")
+	var legacy_economy = economy.snapshot()
+	legacy_economy.version = 17
+	legacy_economy.bits = 3105760
+	legacy_economy.erase("withheld_bits")
+	legacy_economy.erase("service_total")
+	check(restored.restore(legacy_economy) and restored.bits == 3105760 and restored.withheld_bits == 0,"v17 migration retains legacy balance")
+	var bad_economy = economy.snapshot()
+	bad_economy.withheld_bits = bad_economy.work+1
+	check(not restored.restore(bad_economy),"Reject impossible withheld work count")
+	var pressure = Model.new(23)
+	pressure.tick = 1
+	pressure.stock[0] = 5
+	pressure._finish_step(true)
+	check(pressure.copper_drought == 1,"Low stock accumulates pressure even above reserve")
+	pressure.tick = 2
+	pressure.stock[0] = 9
+	pressure.copper_drought = 20
+	pressure._finish_step(true)
+	check(pressure.copper_drought == 19,"Brief recovery reduces rather than erases pressure")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")
