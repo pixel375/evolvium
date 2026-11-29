@@ -34,7 +34,7 @@ jobs:
       - name: Graphical input and layout tests
         run: |
           set -o pipefail
-          XDG_DATA_HOME="$RUNNER_TEMP/evolvium-ui" xvfb-run -a godot --path . --script res://tests/ui.gd 2>&1 | tee "$RUNNER_TEMP/ui.log"
+          XDG_DATA_HOME="$RUNNER_TEMP/evolvium-ui" timeout 90s xvfb-run -a godot --audio-driver Dummy --path . --script res://tests/ui.gd 2>&1 | tee "$RUNNER_TEMP/ui.log"
           if grep -E 'SCRIPT ERROR|Parse Error|ERROR:' "$RUNNER_TEMP/ui.log"; then exit 1; fi
       - name: Export native Linux x86_64
         run: |
@@ -49,7 +49,7 @@ jobs:
       - name: Graphical release smoke test
         run: |
           set -o pipefail
-          XDG_DATA_HOME="$RUNNER_TEMP/evolvium-graphic" xvfb-run -a build/linux/Evolvium.x86_64 --quit-after 120 2>&1 | tee "$RUNNER_TEMP/graphic.log"
+          XDG_DATA_HOME="$RUNNER_TEMP/evolvium-graphic" timeout 90s xvfb-run -a build/linux/Evolvium.x86_64 --audio-driver Dummy --quit-after 120 2>&1 | tee "$RUNNER_TEMP/graphic.log"
           if grep -E 'SCRIPT ERROR|Parse Error|ERROR:' "$RUNNER_TEMP/graphic.log"; then exit 1; fi
       - name: Package native executable
         run: |

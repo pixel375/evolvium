@@ -20,7 +20,7 @@ var autosave: float = 0.0
 var selected: int = -1
 var elapsed: float = 0.0
 var dragging: bool = false
-var blueprint_picker: HBoxContainer
+var blueprint_picker: Choice
 var inventory_label: Label
 var queue_label: Label
 var craft_button: Button
@@ -40,12 +40,12 @@ var max_mode: bool = false
 var ticks_window: int = 0
 var window_time: float = 0.0
 var measured_tps: float = 0.0
-var performance_picker: HBoxContainer
-var infection_picker: HBoxContainer
+var performance_picker: Choice
+var infection_picker: Choice
 var mutation_button: Button
 var care_button: Button
 var sharing_button: Button
-var slot_picker: HBoxContainer
+var slot_picker: Choice
 var active_slot: int = 0
 var allow_autosave: bool = true
 var history_label: Label
@@ -135,7 +135,7 @@ func _ready() -> void:
 	var overlay_picker = Choice.new()
 	for name in ["Circuit","Heat","Energy","Health","Resources","Infection"]:
 		overlay_picker.add_item(name)
-	overlay_picker.item_selected.connect(func(index): overlay = index; queue_redraw())
+	overlay_picker.item_selected.connect(func(index): overlay = index; render_elapsed = 1.0)
 	overview.add_child(overlay_picker)
 	_section(overview,"PERFORMANCE")
 	performance_picker = Choice.new()
@@ -648,6 +648,9 @@ func _refresh() -> void:
 			inspect.text += "\nTasks: %d diagnostic / %d signal pending | %s" % [n.tasks[0],n.tasks[1],Model.ACTION_NAMES[n.action]]
 			inspect.text += "\nCompleted: %d diagnostic / %d signal" % [n.completed[0],n.completed[1]]
 
+func _select_cell(pos: Vector2i) -> void:
+	selected = model.occupied.get(pos,-1)
+
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		if event.button_index in [MOUSE_BUTTON_RIGHT,MOUSE_BUTTON_MIDDLE]:
@@ -662,10 +665,9 @@ func _unhandled_input(event: InputEvent) -> void:
 			camera.force_update_scroll()
 			camera.position += before-get_canvas_transform().affine_inverse()*event.position
 			camera.force_update_scroll()
-		elif event.pressed and event.button_index == MOUSE_BUTTON_LEFT and not model.step_pending:
+		elif event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
 			var p: Vector2i = Vector2i(((get_canvas_transform().affine_inverse()*event.position)/CELL).round())
-			selected = model.occupied.get(p,-1)
-			_refresh_if_ready()
+			_run_action(_select_cell.bind(p))
 	elif event is InputEventMouseMotion and dragging:
 		if not Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT) and not Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE):
 			dragging = false
