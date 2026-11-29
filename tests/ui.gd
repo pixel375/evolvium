@@ -72,13 +72,15 @@ func _run() -> void:
 	game.tabs.current_tab = 1
 	await process_frame
 	await process_frame
-	var scroll: ScrollContainer = game.tabs.get_current_tab_control()
+	var scroll: ScrollContainer = game.workshop_scroll
 	check(scroll.get_v_scroll_bar().max_value > scroll.get_v_scroll_bar().page,"Build page scrolls")
+	var nav_before: Vector2 = game.workshop_nav[0].get_global_rect().position
 	var scroll_at: Vector2 = scroll.get_global_rect().get_center()
 	await _mouse(scroll_at,MOUSE_BUTTON_WHEEL_DOWN,true)
 	await _mouse(scroll_at,MOUSE_BUTTON_WHEEL_DOWN,false)
 	await create_timer(0.25).timeout
 	check(scroll.scroll_vertical > 0,"Wheel scrolls sidebar")
+	check(game.workshop_nav[0].get_global_rect().position == nav_before,"Workshop navigation remains fixed while scrolling")
 	# Complete the actual workshop journey: choose a blueprint, reserve
 	# materials, view a queued order, cancel and then craft/install.
 	scroll.scroll_vertical = 0
@@ -108,7 +110,10 @@ func _run() -> void:
 	for i in range(game.model.FABRICATE_TICKS):
 		game.model.step(false)
 	game._choose_blueprint("processor")
-	check(game.model.inventory.get("processor",0) == 1 and not game.place_button.disabled,"Completed part enables installation")
+	check(game.model.inventory.get("processor",0) == 1 and not game.install_shortcut.disabled,"Completed part enables installation shortcut")
+	await _click(game.install_shortcut,scroll)
+	check(game.workshop_mode == 3 and not game.place_button.disabled,"Separate install view enables placement")
+	await _capture("installation")
 	game._next_socket()
 	game._refresh()
 	var target = game.socket_preview
@@ -125,9 +130,14 @@ func _run() -> void:
 	check(game.stock_parts["processor"].text.contains("1 here"),"Finished stock visual tile shows refunded part")
 	check(game.stock_materials[0].text.contains("Copper"),"Raw material tile labelled")
 	await _capture("inventory")
+	await _click(game.stock_nav[1])
+	check(game.stock_mode == 1 and game.stock_parts["processor"].is_visible_in_tree(),"Finished stock reachable without scrolling raw materials")
+	await _capture("finished-parts")
 	game._toggle_owned()
 	game._refresh()
 	check(game.stock_parts["processor"].visible and not game.stock_parts["battery"].visible,"Owned filter hides empty stock")
+	await _click(game.stock_parts["processor"],game.stock_scroll)
+	check(game.tabs.current_tab == 1 and game.workshop_mode == 3,"Owned part opens installation directly")
 	game.tabs.current_tab = 1
 	game._show_workshop(0)
 	game.catalog_filter.text = "battery"
@@ -159,5 +169,6 @@ func _run() -> void:
 	await process_frame
 	await process_frame
 	check(game.dock.get_global_rect().end.y <= game.get_viewport_rect().size.y+1.0,"16:10 dock fits logical viewport")
+	check(game.workshop_nav[2].get_global_rect().end.x <= game.dock.get_global_rect().end.x,"Fixed workshop navigation fits dock")
 	print("Graphical input tests: ",failures," failures")
 	quit(0 if failures == 0 else 1)

@@ -110,6 +110,28 @@ var catalog_filter: LineEdit
 var catalog_groups: Array[Dictionary] = []
 var stock_owned_only: bool = false
 var owned_button: Button
+var workshop_scroll: ScrollContainer
+var stock_scroll: ScrollContainer
+var stock_pages: Array[VBoxContainer] = []
+var stock_nav: Array[Button] = []
+var stock_mode: int = 0
+var install_title: Label
+var install_icon: TextureRect
+var install_stock: Label
+var install_cost: Label
+var install_shortcut: Button
+var orders_shortcut: Button
+var empty_orders: Label
+var stock_empty: Label
+var stock_count_label: Label
+var selection_icon: TextureRect
+var selection_title: Label
+var selection_health: ProgressBar
+var selection_energy: ProgressBar
+var selection_health_text: Label
+var selection_energy_text: Label
+var selected_card: VBoxContainer
+var selection_build_button: Button
 
 func _ready() -> void:
 	_install_input_actions()
@@ -193,13 +215,24 @@ func _ready() -> void:
 	performance_picker.item_selected.connect(func(index): budget = [2000,6000,10000,14000][index])
 	overview.add_child(performance_picker)
 	_section(overview,"SELECTED COMPONENT")
+	selected_card = _card(overview)
+	var selected_row = HBoxContainer.new()
+	selected_card.add_child(selected_row)
+	selection_icon = _item_icon(selected_row,"core")
+	selection_title = _label(selected_row)
+	selection_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	selection_title.add_theme_font_size_override("font_size",18)
+	selection_health_text = _label(selected_card)
+	selection_health = _meter(selected_card,Color("#72d9a8"))
+	selection_energy_text = _label(selected_card)
+	selection_energy = _meter(selected_card,Color("#edc56d"))
+	selection_build_button = _button(selected_card,"Build near selected chip",_open_install)
 	inspect = _label(overview)
 	damage_button = _button(overview,"Disable component",_damage_selected)
 	recycle_button = _button(overview,"Dismantle leaf",_dismantle)
 	power_plan_button = _button(overview,"Plan regional power",_toggle_power_plan)
 	_label(overview).text = "Click a chip to inspect. Wheel zooms circuit; right/middle drag or WASD pans. Controller: left stick pan, triggers zoom, D-pad and A navigate controls. Tab cycles focus."
-	var build = _page("Build")
-	_make_workshop(build)
+	_make_workshop(_fixed_page("Build"))
 	var lab = _page("Lab")
 	_section(lab,"SAVED ORGANISMS")
 	slot_picker = Choice.new()
@@ -226,7 +259,7 @@ func _ready() -> void:
 	discovery_label = _label(data)
 	_section(data,"HISTORY")
 	history_label = _label(data)
-	_make_stock(_page("Stock"))
+	_make_stock(_fixed_page("Stock"))
 	tabs.tab_changed.connect(func(index):
 		if index != 1:
 			placement_mode = false
@@ -271,6 +304,54 @@ func _item_button(parent: Control, kind: String, action: Callable) -> Button:
 	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	return b
 
+# Header/navigation is outside the scrolling content so returning from
+# the bottom of a long recipe does not require another long scroll.
+func _fixed_page(page_name: String) -> VBoxContainer:
+	var column = VBoxContainer.new()
+	column.name = page_name
+	tabs.add_child(column)
+	return column
+
+func _inner_scroll(parent: VBoxContainer) -> ScrollContainer:
+	var scroll = ScrollContainer.new()
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.follow_focus = true
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	parent.add_child(scroll)
+	return scroll
+
+func _scroll_content(scroll: ScrollContainer) -> VBoxContainer:
+	var column = VBoxContainer.new()
+	column.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(column)
+	return column
+
+func _meter(parent: Control, color: Color) -> ProgressBar:
+	var meter = ProgressBar.new()
+	meter.custom_minimum_size.y = 9
+	meter.show_percentage = false
+	var fill = StyleBoxFlat.new()
+	fill.bg_color = color
+	fill.set_corner_radius_all(3)
+	var back = StyleBoxFlat.new()
+	back.bg_color = Color("#0e1b23")
+	back.set_corner_radius_all(3)
+	meter.add_theme_stylebox_override("fill",fill)
+	meter.add_theme_stylebox_override("background",back)
+	parent.add_child(meter)
+	return meter
+
+func _open_install() -> void:
+	tabs.current_tab = 1
+	_show_workshop(3)
+
+func _stock_select(kind: String) -> void:
+	chosen_kind = kind
+	tabs.current_tab = 1
+	_show_workshop(3 if model.total_parts(kind) > 0 else 1)
+
 func _workshop_page(parent: VBoxContainer) -> VBoxContainer:
 	var page = VBoxContainer.new()
 	parent.add_child(page)
@@ -278,7 +359,7 @@ func _workshop_page(parent: VBoxContainer) -> VBoxContainer:
 	return page
 
 func _show_workshop(mode: int) -> void:
-	if mode != 1:
+	if mode != 3:
 		placement_mode = false
 	var focused: Control = get_viewport().gui_get_focus_owner()
 	if focused != null and workshop_pages[workshop_mode].is_ancestor_of(focused):
@@ -287,8 +368,7 @@ func _show_workshop(mode: int) -> void:
 	for i in range(workshop_pages.size()):
 		workshop_pages[i].visible = i == mode
 		workshop_nav[i].set_pressed_no_signal(i == mode)
-	var scroll: ScrollContainer = tabs.get_tab_control(1)
-	scroll.set_deferred("scroll_vertical",0)
+	workshop_scroll.set_deferred("scroll_vertical",0)
 	_refresh_if_ready()
 
 func _choose_blueprint(kind: String) -> void:
@@ -299,12 +379,21 @@ func _choose_blueprint(kind: String) -> void:
 func _make_workshop(parent: VBoxContainer) -> void:
 	var nav = HBoxContainer.new()
 	parent.add_child(nav)
-	for i in range(3):
-		var button: Button = _button(nav,["Catalog","Craft","Orders"][i],_show_workshop.bind(i))
+	for i in [0,1,3,2]:
+		var button: Button = _button(nav,["Catalog","Craft","Orders","Install"][i],_show_workshop.bind(i))
 		button.toggle_mode = true
+		button.add_theme_font_size_override("font_size",13)
 		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 		workshop_nav.append(button)
-	var catalog = _workshop_page(parent)
+	# Physical display order is Catalog, Craft, Install, Orders; stable
+	# internal modes preserve the tested order index.
+	var install_nav: Button = workshop_nav[2]
+	workshop_nav[2] = workshop_nav[3]
+	workshop_nav[3] = install_nav
+	workshop_scroll = _inner_scroll(parent)
+	var content: VBoxContainer = _scroll_content(workshop_scroll)
+	var catalog = _workshop_page(content)
 	_section(catalog,"CHOOSE A BLUEPRINT")
 	catalog_filter = LineEdit.new()
 	catalog_filter.placeholder_text = "Find a component…"
@@ -321,7 +410,7 @@ func _make_workshop(parent: VBoxContainer) -> void:
 			var b: Button = _item_button(group_box,kind,_choose_blueprint.bind(kind))
 			b.tooltip_text = Items.DESCRIPTION[kind]
 			blueprint_cards[kind] = b
-	var craft = _workshop_page(parent)
+	var craft = _workshop_page(content)
 	var intro: VBoxContainer = _card(craft)
 	var row = HBoxContainer.new()
 	intro.add_child(row)
@@ -338,7 +427,8 @@ func _make_workshop(parent: VBoxContainer) -> void:
 	for i in range(Model.MATERIALS.size()):
 		var ingredient = HBoxContainer.new()
 		ingredients.add_child(ingredient)
-		_item_icon(ingredient,Model.SYMBOLS[i])
+		var icon: TextureRect = _item_icon(ingredient,Model.SYMBOLS[i])
+		icon.custom_minimum_size = Vector2(26,26)
 		var value: Label = _label(ingredient)
 		value.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		recipe_rows.append(value)
@@ -351,14 +441,7 @@ func _make_workshop(parent: VBoxContainer) -> void:
 	quantity_plus = _button(quantity_row,"+",_change_quantity.bind(1))
 	craft_hint = _label(craft)
 	craft_button = _order_button(craft,"Craft one part","fabricate")
-	_section(craft,"2   INSTALL ON CIRCUIT")
-	selection_card = _label(craft)
-	site_button = _button(craft,"Next empty socket",_next_socket)
-	placement_button = _button(craft,"Pick socket on circuit",_toggle_placement)
-	place_hint = _label(craft)
-	place_button = _order_button(craft,"Install part","place")
-	replace_hint = _label(craft)
-	replace_button = _order_button(craft,"Upgrade / replace processor","replace")
+	install_shortcut = _button(craft,"Install finished part",_open_install)
 	region_controls = VBoxContainer.new()
 	craft.add_child(region_controls)
 	_section(region_controls,"REGIONAL SUPPLY HUB")
@@ -367,18 +450,17 @@ func _make_workshop(parent: VBoxContainer) -> void:
 	return_raw_button = _button(region_controls,"Return raw materials to core",_return_hub.bind(false))
 	return_part_button = _button(region_controls,"Return selected part to core",_return_hub.bind(true))
 	auto_button = _button(region_controls,"Auto stock",_toggle_hub_auto)
-	var orders = _workshop_page(parent)
+	var orders = _workshop_page(content)
 	_section(orders,"MANUFACTURING & CONSTRUCTION")
 	queue_label = _label(orders)
-	_label(orders).text = "Workers advance independently when powered. Cancel an order from its own card."
+	empty_orders = _label(_card(orders))
+	empty_orders.text = "No active orders. Craft a component to get started."
+	orders_shortcut = _button(orders,"Install finished part",_open_install)
 	for i in range(Model.MAX_JOBS):
 		var card: VBoxContainer = _card(orders)
 		var name: Label = _label(card)
 		name.add_theme_color_override("font_color",Color("#75f5df"))
-		var progress = ProgressBar.new()
-		progress.custom_minimum_size.y = 12
-		progress.show_percentage = false
-		card.add_child(progress)
+		var progress: ProgressBar = _meter(card,Color("#71cfc0"))
 		var info: Label = _label(card)
 		var cancel = Button.new()
 		cancel.text = "Cancel order"
@@ -386,8 +468,30 @@ func _make_workshop(parent: VBoxContainer) -> void:
 		card.add_child(cancel)
 		cancel.pressed.connect(func(): _request_cancel_card(i))
 		order_cards.append({"panel":card.get_parent(),"name":name,"progress":progress,"info":info,"cancel":cancel,"job":null})
+	# Individual cancellation controls are enough; avoid competing actions.
 	cancel_button = _button(orders,"Cancel oldest order",_cancel_job)
+	cancel_button.hide()
 	cancel_worker_button = _button(orders,"Cancel selected worker's order",_cancel_worker_job)
+	cancel_worker_button.hide()
+	var install = _workshop_page(content)
+	var intro_install: VBoxContainer = _card(install)
+	var install_row = HBoxContainer.new()
+	intro_install.add_child(install_row)
+	install_icon = _item_icon(install_row,"processor")
+	install_title = _label(install_row)
+	install_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	install_title.add_theme_font_size_override("font_size",18)
+	install_stock = _label(intro_install)
+	install_cost = _label(intro_install)
+	_section(install,"INSTALL ON CIRCUIT")
+	selection_card = _label(install)
+	site_button = _button(install,"Next empty socket",_next_socket)
+	placement_button = _button(install,"Pick socket on circuit",_toggle_placement)
+	place_hint = _label(install)
+	place_button = _order_button(install,"Install part","place")
+	_section(install,"PROCESSOR UPGRADE")
+	replace_hint = _label(install)
+	replace_button = _order_button(install,"Upgrade / replace processor","replace")
 	# Keep only the visible workshop page in the scroll layout.
 	for i in range(workshop_pages.size()):
 		workshop_pages[i].visible = i == 0
@@ -398,10 +502,21 @@ func _make_stock(parent: VBoxContainer) -> void:
 	stock_location = _label(parent)
 	stock_switch = _button(parent,"View selected hub",_toggle_stock_location)
 	stock_summary = _label(parent)
-	_section(parent,"RAW MATERIALS")
+	var nav = HBoxContainer.new()
+	parent.add_child(nav)
+	for i in range(2):
+		var b: Button = _button(nav,["Materials","Parts"][i],_show_stock.bind(i))
+		b.toggle_mode = true
+		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		stock_nav.append(b)
+	stock_scroll = _inner_scroll(parent)
+	var content: VBoxContainer = _scroll_content(stock_scroll)
+	var raw_page = VBoxContainer.new()
+	content.add_child(raw_page)
+	stock_pages.append(raw_page)
 	var grid = GridContainer.new()
 	grid.columns = 2
-	parent.add_child(grid)
+	raw_page.add_child(grid)
 	for i in range(Model.MATERIALS.size()):
 		var tile: VBoxContainer = _card(grid)
 		var row = HBoxContainer.new()
@@ -410,12 +525,30 @@ func _make_stock(parent: VBoxContainer) -> void:
 		var label: Label = _label(row)
 		label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		stock_materials.append(label)
-	_section(parent,"FINISHED COMPONENTS")
-	owned_button = _button(parent,"Show owned parts only",_toggle_owned)
-	_label(parent).text = "Available stock; reserved items appear under Orders."
+	var part_page = VBoxContainer.new()
+	content.add_child(part_page)
+	stock_pages.append(part_page)
+	owned_button = _button(part_page,"Show owned parts only",_toggle_owned)
+	stock_count_label = _label(part_page)
+	stock_empty = _label(_card(part_page))
+	stock_empty.text = "No finished parts here. Open Build to craft components."
 	for kind in Model.COST:
-		var b: Button = _item_button(parent,kind,_choose_blueprint.bind(kind))
+		var b: Button = _item_button(part_page,kind,_stock_select.bind(kind))
 		stock_parts[kind] = b
+	for i in range(stock_pages.size()):
+		stock_pages[i].visible = i == 0
+		stock_nav[i].set_pressed_no_signal(i == 0)
+
+func _show_stock(mode: int) -> void:
+	var focused: Control = get_viewport().gui_get_focus_owner()
+	if focused != null and stock_pages[stock_mode].is_ancestor_of(focused):
+		focused.release_focus()
+	stock_mode = mode
+	for i in range(stock_pages.size()):
+		stock_pages[i].visible = i == mode
+		stock_nav[i].set_pressed_no_signal(i == mode)
+	stock_scroll.set_deferred("scroll_vertical",0)
+	_refresh_if_ready()
 
 func _filter_catalog(query: String) -> void:
 	var needle: String = query.strip_edges().to_lower()
@@ -510,7 +643,15 @@ func _refresh_workshop() -> void:
 	recipe_title.text = Items.NAMES[kind]
 	recipe_icon.texture = Items.texture(kind)
 	recipe_description.text = Items.DESCRIPTION[kind]
-	inventory_label.text = "%d finished parts available across organism" % model.total_parts(kind)
+	var total: int = model.total_parts(kind)
+	inventory_label.text = "%d finished parts available" % total
+	install_title.text = Items.NAMES[kind]
+	install_icon.texture = Items.texture(kind)
+	install_stock.text = "%d finished parts available across circuit" % total
+	install_cost.text = "%d Bits per installation · %d spendable" % [cost[0],maxi(0,model.bits-Model.REPAIR_BITS)]
+	install_shortcut.disabled = total == 0
+	orders_shortcut.disabled = total == 0
+	orders_shortcut.text = "Install %s (%d ready)" % [Items.NAMES[kind],total]
 	craft_location.text = "Fabrication at %s · %d work units" % ["Core" if worker == 0 else "Hub #%d" % worker,Model.FABRICATE_TICKS]
 	craft_location_button.visible = model.hub_stock.has(selected)
 	craft_location_button.text = "Use selected hub instead" if worker == 0 else "Use core instead"
@@ -549,6 +690,7 @@ func _refresh_workshop() -> void:
 	auto_button.text = "Stop auto stock" if model.hub_auto.has(selected) else "Auto stock this blueprint"
 	auto_button.disabled = not model.hub_stock.has(selected) or (not model.hub_auto.has(selected) and (not model._live_hub(selected) or not model.blueprint_unlocked(kind)))
 	queue_label.text = "%d / %d orders · %d worker lanes" % [model.jobs.size(),Model.MAX_JOBS,model.active_workers()]
+	empty_orders.get_parent().get_parent().visible = model.jobs.is_empty()
 	workshop_nav[2].text = "Orders %d" % model.jobs.size()
 	for i in range(order_cards.size()):
 		var card: Dictionary = order_cards[i]
@@ -562,7 +704,9 @@ func _refresh_workshop() -> void:
 		card.name.text = "%s · %s" % [mode,Items.NAMES.get(job.kind,job.kind)]
 		card.progress.max_value = job.total
 		card.progress.value = job.done
-		var lane: String = "Waiting for earlier order" if model.first_worker_job(job.worker) != i else ("Needs power / repair" if model.nodes[job.worker].health <= 0.0 or model.nodes[job.worker].energy < Model.BUILD_ENERGY or model.nodes[job.worker].isolated else "Active lane")
+		var lane: String = "Waiting for earlier order" if model.first_worker_job(job.worker) != i else ("Needs power / repair" if model.nodes[job.worker].health <= 0.0 or model.nodes[job.worker].energy < Model.BUILD_ENERGY or model.nodes[job.worker].isolated else "Ready worker · power permitting")
+		if job.mode in ["place","replace"] and job.source > 0 and (not model._live_hub(job.source) or model.nodes[job.source].isolated):
+			lane = "Source hub unavailable"
 		card.info.text = "#%d · %s\n%d / %d work · %d%%" % [job.worker,lane,job.done,job.total,int(100.0*job.done/job.total)]
 		card.cancel.text = "Cancel & refund" if job.done == 0 else ("Scrap started craft" if job.mode == "fabricate" else "Cancel shipment" if job.mode in ["supply","return","return_part"] else "Cancel (return part)")
 		card.cancel.tooltip_text = "Unstarted craft refunds materials; started craft is scrapped. Installation returns the part; Bits refunded only before work starts."
@@ -579,7 +723,10 @@ func _refresh_stock() -> void:
 	stock_summary.text = "%d / %d raw committed · %d / %d parts committed" % [model.hub_committed(selected),Model.HUB_CAPACITY,model.hub_parts_committed(selected),Model.HUB_PART_CAPACITY] if local else "%d Bits · %d raw units · %d finished parts\n%d Cu and %d Bits reserved for repairs" % [model.bits,model._stock_count(materials),model._part_count(parts),Model.REPAIR_COPPER,Model.REPAIR_BITS]
 	for i in range(stock_materials.size()):
 		stock_materials[i].text = "%s\n%d" % [Model.MATERIALS[i],materials[i]]
+	stock_count_label.text = "%d finished parts at this location" % model._part_count(parts)
+	stock_empty.get_parent().get_parent().visible = model._part_count(parts) == 0
 	owned_button.text = "Show all components" if stock_owned_only else "Show owned parts only"
+	stock_nav[1].text = "Parts %d" % model._part_count(parts)
 	for key in stock_parts:
 		var button: Button = stock_parts[key]
 		button.text = "%s\n%d here · %d total" % [Items.NAMES[key],parts.get(key,0),model.total_parts(key)]
@@ -685,6 +832,7 @@ func _toggle_dock() -> void:
 func _refresh_if_ready() -> void:
 	if not model.step_pending and is_instance_valid(sharing_button):
 		_refresh()
+		queue_redraw()
 
 
 func _refresh_catalog() -> void:
@@ -1008,8 +1156,17 @@ func _refresh() -> void:
 	damage_button.disabled = selected <= 0 or selected >= model.nodes.size() or model.nodes[selected].health <= 0.0
 	inject_button.disabled = selected < 0 or selected >= model.nodes.size() or model.nodes[selected].health <= 0.0 or model.nodes[selected].infection != 0
 	inspect.text = "Select a component to inspect"
+	selected_card.get_parent().visible = selected >= 0 and selected < model.nodes.size()
 	if selected >= 0 and selected < model.nodes.size():
 		var n: Dictionary = model.nodes[selected]
+		selection_title.text = "%s #%d" % [Items.NAMES.get(n.kind,"Core"),n.id]
+		selection_icon.texture = Items.texture(n.kind)
+		selection_health_text.text = "Health  %.0f%%" % n.health
+		selection_health.value = n.health
+		selection_energy_text.text = "Supply  %.2f energy" % n.energy
+		selection_energy.max_value = maxf(18.0,n.energy)
+		selection_energy.value = n.energy
+		selection_build_button.disabled = n.retired or n.health <= 0.0
 		inspect.text = "#%d %s | Health %.0f%% | Heat %.1f | Supply %.2f\nAge %d ticks | Work %d | Charge %.1f" % [
 			n.id,n.kind,n.health,n.heat,n.energy,model.tick-n.born,n.work,n.charge]
 		inspect.text += "\n%s%s | Immune memory P:%d T:%d S:%d" % [Model.INFECTION_NAMES[n.infection]," / quarantined" if n.isolated else "",n.immunity[0],n.immunity[1],n.immunity[2]]
@@ -1048,7 +1205,7 @@ func _refresh() -> void:
 			inspect.text += "\nLink checks: %d acknowledged / %d failed" % [n.signal_ok,n.signal_failed]
 
 func _select_cell(pos: Vector2i) -> void:
-	if placement_mode and dock.visible and tabs.current_tab == 1 and workshop_mode == 1:
+	if placement_mode and dock.visible and tabs.current_tab == 1 and workshop_mode == 3:
 		if selected >= 0 and selected < model.nodes.size():
 			var direction: Vector2i = pos-model.nodes[selected].pos
 			var index: int = Model.DIRECTIONS.find(direction)
@@ -1126,7 +1283,7 @@ func _draw() -> void:
 				var colors = ["#cd8751","#a1b7f1","#c4cad4"]
 				var tint = Color(colors[vein[0]]) if vein[1] > 0 else Color("#354652")
 				draw_circle(point,5.0,tint)
-	if dock.visible and tabs.current_tab == 1 and workshop_mode == 1 and socket_preview != null:
+	if dock.visible and tabs.current_tab == 1 and workshop_mode == 3 and socket_preview != null:
 		var ghost: Vector2 = Vector2(socket_preview)*CELL
 		var anchor: Vector2 = Vector2(model.nodes[selected].pos)*CELL if selected >= 0 and selected < model.nodes.size() else ghost
 		if placement_mode and selected >= 0 and selected < model.nodes.size():

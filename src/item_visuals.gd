@@ -1,7 +1,7 @@
 extends RefCounted
 const NAMES = {"processor":"Processor","processor_mk2":"Processor MK II","capacitor":"Capacitor","resistor":"Resistor","collector":"Collector","cooler":"Cooler","security":"Security chip","extractor":"Extractor","hub":"Supply hub","generator":"Generator","battery":"Battery","regulator":"Regulator"}
 const DESCRIPTION = {"processor":"Performs diagnostic and communication work.","processor_mk2":"Research upgrade: lower efficient-action energy cost.","capacitor":"Buffers surplus energy for downstream loads.","resistor":"Dissipates excess energy as heat.","collector":"Harvests ambient power when upstream supply is present.","cooler":"Reduces heat in its parent component.","security":"Monitors nearby components for simulated infection.","extractor":"Collects finite deposits across an extended area.","hub":"Stores materials and fabricates parts locally.","generator":"Produces independent cyclic ambient energy.","battery":"Stores up to 24 energy units with conversion losses.","regulator":"Caps downstream flow and improves link efficiency."}
-const COLORS = {"processor":"#5eead4","processor_mk2":"#b6a2ff","capacitor":"#78a6ff","resistor":"#e0bd79","collector":"#91db93","cooler":"#86e7ff","security":"#63d7a0","extractor":"#e5a875","hub":"#d9b5fa","generator":"#f4ce73","battery":"#b5db76","regulator":"#7ebdff","Cu":"#d59163","Si":"#a6baf2","Al":"#ced9e4","Fe":"#a0aab3","C":"#a8b4bd","Co":"#6c8bf5","Ni":"#93d1ab","bits":"#f3ca78"}
+const COLORS = {"processor":"#5eead4","processor_mk2":"#b6a2ff","capacitor":"#78a6ff","resistor":"#e0bd79","collector":"#91db93","cooler":"#86e7ff","security":"#63d7a0","extractor":"#e5a875","hub":"#d9b5fa","generator":"#f4ce73","battery":"#b5db76","regulator":"#7ebdff","Cu":"#d59163","Si":"#a6baf2","Al":"#ced9e4","Fe":"#a0aab3","C":"#a8b4bd","Co":"#6c8bf5","Ni":"#93d1ab","bits":"#f3ca78","core":"#79ffe3"}
 static var cache: Dictionary = {}
 
 static func texture(kind: String) -> Texture2D:
@@ -16,6 +16,8 @@ static func texture(kind: String) -> Texture2D:
 	else:
 		body = '<path d="M3 9H8M3 18H8M3 27H8M28 9H33M28 18H33M28 27H33" stroke="%s" stroke-width="2"/><rect x="8" y="4" width="20" height="28" rx="3" fill="#142730" stroke="%s" stroke-width="1.5"/>' % [color,color]
 		match kind:
+			"core":
+				body += '<circle cx="18" cy="18" r="8" fill="%s" fill-opacity=".3" stroke="%s"/><circle cx="18" cy="18" r="4" fill="%s"/>' % [color,color,color]
 			"battery","capacitor":
 				body += '<rect x="12" y="9" width="12" height="18" rx="2" fill="none" stroke="%s"/><path d="M15 13H21M15 18H21M15 23H21" stroke="%s" stroke-width="3"/>' % [color,color]
 			"generator","collector","cooler":
