@@ -40,6 +40,8 @@ var window_time: float = 0.0
 var measured_tps: float = 0.0
 var performance_picker: OptionButton
 var infection_picker: OptionButton
+var mutation_button: Button
+var care_button: Button
 var slot_picker: OptionButton
 var active_slot: int = 0
 var allow_autosave: bool = true
@@ -111,6 +113,10 @@ func _ready() -> void:
 	infection_picker.add_item("Signal disruption",3)
 	infection_row.add_child(infection_picker)
 	_button(infection_row,"Inject simulation virus",_inject)
+	var immune_row = HBoxContainer.new()
+	column.add_child(immune_row)
+	mutation_button = _button(immune_row,"Variation off",_toggle_mutation)
+	care_button = _button(immune_row,"Adaptive care off",_toggle_care)
 	var controls = HBoxContainer.new()
 	column.add_child(controls)
 	performance_picker = OptionButton.new()
@@ -289,6 +295,16 @@ func _fabrication_request(mode: String) -> void:
 	var ok: bool = model.queue_fabrication(kind,worker) if mode == "fabricate" else model.queue_install(kind,selected,mode == "replace")
 	status.text = "Job queued" if ok else "Cannot queue: check resources, blueprint, selection and compatibility"
 
+func _toggle_mutation() -> void:
+	if _at_boundary():
+		model.mutation_enabled = not model.mutation_enabled
+		status.text = "Fictional variation enabled" if model.mutation_enabled else "New variation disabled; existing variants remain"
+
+func _toggle_care() -> void:
+	if _at_boundary():
+		model.adaptive_care = not model.adaptive_care
+		status.text = "Adaptive recovery enabled" if model.adaptive_care else "Standard treatment enabled"
+
 func _inject() -> void:
 	if not _at_boundary():
 		return
@@ -443,6 +459,9 @@ func _refresh() -> void:
 	if history_panel.visible:
 		_refresh_history()
 	hud.text += "\nInfected %d | Detected %d | Recovered %d | Last peak %d" % [model.infected_count(),model.outbreak.detected,model.outbreak.recovered,model.outbreak.last_peak]
+	hud.text += "\nVariations %d | Extra treatment units %d" % [model.mutation_total,model.intensive_total]
+	mutation_button.text = "Variation on" if model.mutation_enabled else "Variation off"
+	care_button.text = "Adaptive care on" if model.adaptive_care else "Adaptive care off"
 	for i in range(blueprint_picker.item_count):
 		var kind: String = blueprint_picker.get_item_metadata(i)
 		blueprint_picker.set_item_disabled(i,not model.blueprint_unlocked(kind))
@@ -511,8 +530,9 @@ func _refresh() -> void:
 			inspect.text += "\nOutput cap %.2f per link | %.0f%% transfer efficiency" % [Model.REGULATOR_LIMIT*Model.REGULATOR_EFFICIENCY,100.0*Model.REGULATOR_EFFICIENCY]
 		if n.kind == "security":
 			inspect.text += "\nSecurity monitoring: %s" % ("active" if n.security_active else "inactive")
-		if n.isolated:
-			inspect.text += " (%d/%d treatment)" % [n.treatment,Model.TREATMENT_TICKS]
+		if n.infection > 0:
+			inspect.text += "\nVariant %s | Treatment %d/%d" % [Model.PHENOTYPE_NAMES[n.phenotype],n.treatment,Model.treatment_target(n.phenotype)]
+		inspect.text += "\nLearned recovery P:%.1f T:%.1f S:%.1f ticks" % [n.care_memory[0],n.care_memory[1],n.care_memory[2]]
 		var vein: Array = model.deep_deposits.get(n.pos,model.deposits.get(n.pos,[]))
 		if not vein.is_empty():
 			inspect.text += "\nDeposit: %s (%d remaining)" % [Model.MATERIALS[vein[0]],vein[1]]

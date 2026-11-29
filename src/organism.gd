@@ -1,7 +1,11 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 14
+const VERSION = 15
+# Fictional variation changes only abstract recovery workload.
+const PHENOTYPE_NAMES = ["Standard","Light","Heavy"]
+const PHENOTYPE_WORK = [8,6,10]
+const MUTATION_CHANCE = 0.15
 const POWER_WINDOW = 30
 const MAX_POWER_REGIONS = 32
 const POWER_PLAN_BUFFER = 4
@@ -87,6 +91,10 @@ var auto_orders: int = 0
 var local_mined: int = 0
 var power_regions: Dictionary = {}
 var power_builds: int = 0
+var mutation_enabled: bool = false
+var adaptive_care: bool = false
+var mutation_total: int = 0
+var intensive_total: int = 0
 var delivered_total: int = 0
 var jobs: Array = []
 var outbreak: Dictionary = OUTBREAK_START.duplicate()
@@ -120,7 +128,7 @@ func _add(pos: Vector2i, parent: int, kind: String) -> void:
 		"heat": 20.0, "energy": 0.0, "born": tick, "work": 0, "charge": 0.0,
 		"tasks": [0, 0], "completed": [0, 0], "policy": [0.0,0.0,0.0,0.0,0.0,0.0],
 		"trials": [0,0,0,0,0,0], "action": 1, "retired": false,
-		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0,0], "security_active": false})
+		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0,0], "security_active": false, "phenotype":0, "care_ticks":0, "care_memory":[0.0,0.0,0.0]})
 	# Inherit estimates, never the parent’s observation counts or completed work.
 	if parent >= 0 and is_processor(kind) and is_processor(nodes[parent].kind):
 		for i in range(6):
@@ -435,6 +443,7 @@ func _complete_construction(job: Dictionary) -> void:
 			stock[i] += int(floor(float(old_cost[i+1]) * 0.5 * n.health / 100.0))
 		_clear_infection(n,false)
 		n.immunity = [0,0,0]
+		n.care_memory = [0.0,0.0,0.0]
 		n.security_active = false
 		n.kind = job.kind
 		n.health = 100.0
@@ -631,8 +640,8 @@ func infected_count() -> int:
 			count += 1
 	return count
 
-func _infect(id: int, strain: int) -> bool:
-	if id < 0 or id >= nodes.size() or strain < 1 or strain >= INFECTION_NAMES.size():
+func _infect(id: int, strain: int, phenotype: int = 0) -> bool:
+	if id < 0 or id >= nodes.size() or strain < 1 or strain >= INFECTION_NAMES.size() or phenotype < 0 or phenotype >= PHENOTYPE_NAMES.size():
 		return false
 	var n: Dictionary = nodes[id]
 	if n.retired or n.health <= 0.0 or n.infection != 0:
@@ -642,6 +651,8 @@ func _infect(id: int, strain: int) -> bool:
 		outbreak.peak = 0
 		outbreak.outbreaks += 1
 	n.infection = strain
+	n.phenotype = phenotype
+	n.care_ticks = 0
 	n.security_active = false
 	n.infection_age = 0
 	n.isolated = false
@@ -660,12 +671,30 @@ func _clear_infection(n: Dictionary, recovered: bool) -> void:
 	if n.infection > 0 and recovered:
 		var slot: int = n.infection-1
 		n.immunity[slot] = mini(3,n.immunity[slot]+1)
+		# Store measured quarantine time, not fabricated success. Retain
+		# experience even while adaptive care is disabled for comparison.
+		var observed: float = float(n.care_ticks)
+		var prior: float = n.care_memory[slot]
+		n.care_memory[slot] = observed if prior == 0.0 else lerpf(prior,observed,0.25)
 		outbreak.recovered += 1
 		_log("Recovered #%d; %s memory %d" % [n.id,INFECTION_NAMES[n.infection],n.immunity[slot]])
 	n.infection = 0
 	n.infection_age = 0
 	n.isolated = false
 	n.treatment = 0
+	n.phenotype = 0
+	n.care_ticks = 0
+
+static func treatment_target(phenotype: int) -> int:
+	return PHENOTYPE_WORK[phenotype]
+
+# Random bounded fictional phenotype variation; neither host code nor
+# transmission probability is modified by the phenotype.
+func _child_phenotype(parent: int) -> int:
+	if not mutation_enabled or rng.randf() >= MUTATION_CHANCE:
+		return parent
+	# Select one of the other two workload variants.
+	return (parent+rng.randi_range(1,PHENOTYPE_NAMES.size()-1))%PHENOTYPE_NAMES.size()
 
 func security_coverage() -> Dictionary:
 	var coverage: Dictionary = {}
@@ -717,9 +746,13 @@ func _infection_tick(defense: bool = true) -> void:
 			if coverage.has(target.id):
 				chance *= 0.5
 			if rng.randf() < chance:
-				pending[target.id] = source.infection
+				var phenotype: int = _child_phenotype(source.phenotype)
+				pending[target.id] = [source.infection,phenotype,source.phenotype]
 		for id in pending:
-			_infect(id,pending[id])
+			var child: Array = pending[id]
+			if _infect(id,child[0],child[1]) and child[1] != child[2]:
+				mutation_total += 1
+				_log("Simulated variation at #%d: %s" % [id,PHENOTYPE_NAMES[child[1]]])
 	outbreak.peak = maxi(outbreak.peak,infected_count())
 
 func _outbreak_finish() -> void:
@@ -836,12 +869,22 @@ func _power_advance(limit: int) -> bool:
 			used += drain
 			if n.infection == 2:
 				infection_heat = drain * 4.0
-			if n.isolated and remaining >= IMMUNE_ENERGY:
-				remaining -= IMMUNE_ENERGY
-				used += IMMUNE_ENERGY
-				n.treatment += 1
-				if n.treatment >= TREATMENT_TICKS:
-					_clear_infection(n,true)
+			if n.isolated:
+				n.care_ticks += 1
+				if remaining >= IMMUNE_ENERGY:
+					var target: int = treatment_target(n.phenotype)
+					var units: int = 1
+					# Based on this component's prior measured recovery time;
+					# use extra energy only when a full second unit is needed.
+					if adaptive_care and n.care_memory[n.infection-1] >= float(TREATMENT_TICKS) and target-n.treatment >= 2 and remaining >= 2.0*IMMUNE_ENERGY:
+						units = 2
+						intensive_total += 1
+					var care_cost: float = float(units)*IMMUNE_ENERGY
+					remaining -= care_cost
+					used += care_cost
+					n.treatment += units
+					if n.treatment >= target:
+						_clear_infection(n,true)
 		if n.kind == "security" and n.infection == 0 and remaining >= SECURITY_ENERGY:
 			remaining -= SECURITY_ENERGY
 			used += SECURITY_ENERGY
@@ -1189,7 +1232,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -1207,7 +1250,8 @@ func restore(data: Dictionary) -> bool:
 	var old_auto: bool = old_parts or data.get("version") == 11
 	var old_power: bool = old_auto or data.get("version") == 12
 	var old_planning: bool = old_power or data.get("version") == 13
-	if (not old_planning and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_evolution: bool = old_planning or data.get("version") == 14
+	if (not old_evolution and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -1308,7 +1352,24 @@ func restore(data: Dictionary) -> bool:
 		for key in ["infection","infection_age","treatment"]:
 			if not n.get(key) is int or n[key] < 0:
 				return false
-		if n.infection >= INFECTION_NAMES.size() or n.treatment >= TREATMENT_TICKS or not n.get("isolated") is bool:
+		if n.infection >= INFECTION_NAMES.size() or not n.get("isolated") is bool:
+			return false
+		if old_evolution:
+			n.phenotype = 0
+			n.care_ticks = n.treatment
+			n.care_memory = [0.0,0.0,0.0]
+		if not n.get("phenotype") is int or n.phenotype < 0 or n.phenotype >= PHENOTYPE_NAMES.size():
+			return false
+		if n.treatment >= treatment_target(n.phenotype) or not n.get("care_ticks") is int or n.care_ticks < 0 or n.treatment > 2*n.care_ticks:
+			return false
+		if not n.get("care_memory") is Array or n.care_memory.size() != INFECTION_NAMES.size()-1:
+			return false
+		for duration in n.care_memory:
+			if not duration is float or not is_finite(duration) or duration < 0.0:
+				return false
+		if n.infection == 0 and (n.phenotype != 0 or n.care_ticks != 0):
+			return false
+		if not n.isolated and n.care_ticks != 0:
 			return false
 		if not n.get("immunity") is Array or n.immunity.size() != INFECTION_NAMES.size()-1:
 			return false
@@ -1546,6 +1607,23 @@ func restore(data: Dictionary) -> bool:
 			if sample.low+sample.high > sample.samples or not sample.get("sum") is float or not is_finite(sample.sum) or sample.sum < 0.0 or not sample.get("decision") is String:
 				return false
 			next_regions[id] = sample.duplicate()
+	var next_mutation: bool = false
+	var next_adaptive: bool = false
+	var next_mutations: int = 0
+	var next_intensive: int = 0
+	if not old_evolution:
+		for field in ["mutation_enabled","adaptive_care"]:
+			if not data.get(field) is bool:
+				return false
+		for field in ["mutations","intensive"]:
+			if not data.get(field) is int or data[field] < 0:
+				return false
+		if data.mutations > next_outbreak.cases:
+			return false
+		next_mutation = data.mutation_enabled
+		next_adaptive = data.adaptive_care
+		next_mutations = data.mutations
+		next_intensive = data.intensive
 	seed_value = data.seed
 	rng.seed = seed_value
 	rng.state = data.rng
@@ -1569,6 +1647,10 @@ func restore(data: Dictionary) -> bool:
 	local_mined = next_local_mined
 	power_regions = next_regions
 	power_builds = next_power_builds
+	mutation_enabled = next_mutation
+	adaptive_care = next_adaptive
+	mutation_total = next_mutations
+	intensive_total = next_intensive
 	returned_total = next_returned
 	returned_parts = next_returned_parts
 	delivered_total = next_delivered

@@ -831,6 +831,67 @@ func _initialize() -> void:
 	v13.erase("power_builds")
 	check(restored.restore(v13) and restored.power_regions.is_empty() and restored.power_builds == 0,"v13 migrates with planning off")
 	print("Regional planning benchmark: built=",planner.power_builds," cyclic max_charge=",max_charge," backup_ticks=",backup_ticks)
+	# Fictional phenotypes are inherited, bounded, and only modify recovery
+	# workload, not real code or transmission rates.
+	var variants = Model.new(27)
+	for i in range(1,25):
+		var x: int = i%5
+		var y: int = floori(float(i)/5)
+		variants._add(Vector2i(x,y),i-1 if x>0 else i-5,"processor")
+	variants.mutation_enabled = true
+	variants.inject_infection(0,1)
+	for i in range(120):
+		variants.step(false,false)
+	check(variants.mutation_total > 0 and variants.mutation_total <= variants.outbreak.cases,"Fictional transmission produces bounded inherited variation")
+	var variant_copy = Model.new(0)
+	check(variant_copy.restore(variants.snapshot()),"Variant state persists")
+	for i in range(20):
+		variants.step(false,false)
+		variant_copy.step(false,false)
+	check(variants.snapshot() == variant_copy.snapshot(),"Variant evolution deterministic after restore")
+	var invalid_variant = variants.snapshot()
+	invalid_variant.nodes[0].phenotype = 99
+	check(not restored.restore(invalid_variant),"Reject invalid phenotype")
+	# Controlled recovery workloads and explicit energy ledger.
+	var heavy = Model.new(52)
+	check(heavy._infect(0,1,2),"Heavy fictional workload fixture")
+	heavy.nodes[0].isolated = true
+	for i in range(9):
+		heavy.tick += 1
+		heavy._power_tick(false,false)
+	check(heavy.nodes[0].infection == 1 and heavy.nodes[0].treatment == 9,"Heavy phenotype takes more treatment work")
+	heavy.tick += 1
+	heavy._power_tick(false,false)
+	check(heavy.nodes[0].infection == 0 and heavy.nodes[0].care_memory[0] == 10.0,"Actual recovery duration retained")
+	# Learn from a first ordinary episode; compare second episode using
+	# identical saved state, one arm standard and one adaptive.
+	var care = Model.new(61)
+	care.inject_infection(0,1)
+	for i in range(30):
+		care.step(false)
+	check(care.infected_count() == 0 and care.nodes[0].care_memory[0] == 8.0,"First ordinary episode trains recovery estimate")
+	var standard_care = Model.new(0)
+	check(standard_care.restore(care.snapshot()),"Care comparison starts from same state")
+	care.adaptive_care = true
+	for sim in [care,standard_care]:
+		sim.inject_infection(0,1)
+	for i in range(30):
+		care.step(false)
+		standard_care.step(false)
+		var ledger_care: Dictionary = care.power
+		check(absf(ledger_care.generated+ledger_care.stored_before-ledger_care.used-ledger_care.lost-ledger_care.unused-ledger_care.stored_after)<0.00001,"Intensive recovery energy conserved")
+	check(care.infected_count() == 0 and standard_care.infected_count() == 0 and care.intensive_total == 4,"Adaptive care pays four extra treatment units")
+	check(care.outbreak.last_duration < standard_care.outbreak.last_duration and care.nodes[0].care_memory[0] < standard_care.nodes[0].care_memory[0],"Adaptive recovery reduces quarantine in powered core fixture")
+	check(restored.restore(care.snapshot()) and restored.snapshot() == care.snapshot(),"Care policy and experience persist")
+	var v14 = care.snapshot()
+	v14.version = 14
+	for field in ["mutation_enabled","adaptive_care","mutations","intensive"]:
+		v14.erase(field)
+	for n in v14.nodes:
+		for field in ["phenotype","care_ticks","care_memory"]:
+			n.erase(field)
+	check(restored.restore(v14) and not restored.adaptive_care and not restored.mutation_enabled and restored.nodes[0].immunity == care.nodes[0].immunity,"v14 migration preserves existing immunity with new modes off")
+	print("Fictional evolution benchmark: mutations=",variants.mutation_total," cases=",variants.outbreak.cases," adaptive_duration=",care.outbreak.last_duration," standard_duration=",standard_care.outbreak.last_duration," intensive=",care.intensive_total)
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")
