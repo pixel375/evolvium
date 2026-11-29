@@ -262,6 +262,79 @@ func _initialize() -> void:
 	v4.stock = v4.stock.slice(0,3)
 	v4.erase("deep_deposits")
 	check(restored.restore(v4) and restored.stock.size() == 7 and restored.stock.slice(3) == [0,0,0,0], "v4 resource migration preserves original balances")
+	var epidemic = Model.new(51)
+	epidemic._add(Vector2i.RIGHT,0,"processor")
+	epidemic._add(Vector2i(2,0),1,"processor")
+	check(not epidemic.inject_infection(-1,1) and not epidemic.inject_infection(1,9), "Invalid injection rejected")
+	check(epidemic.inject_infection(1,1) and not epidemic.inject_infection(1,2), "One infection per component")
+	for i in range(4):
+		epidemic.step(false)
+	var infected_copy = Model.new(0)
+	check(infected_copy.restore(epidemic.snapshot()), "Infection save roundtrip")
+	for i in range(60):
+		epidemic.step(false)
+		infected_copy.step(false)
+		var ledger: Dictionary = epidemic.power
+		check(absf(ledger.generated+ledger.stored_before-ledger.used-ledger.lost-ledger.unused-ledger.stored_after)<0.00001,"Infection and treatment energy conserved")
+	check(epidemic.snapshot() == infected_copy.snapshot(), "Outbreak continuation deterministic")
+	check(epidemic.infected_count() == 0 and epidemic.outbreak.recovered > 0 and epidemic.outbreak.last_duration > 0, "Autonomous outbreak recovery")
+	check(epidemic.nodes[1].immunity[0] > 0, "Recovered component retains strain memory")
+	var known = Model.new(10)
+	known._add(Vector2i.RIGHT,0,"processor")
+	known.nodes[1].immunity[0] = 3
+	known.inject_infection(1,1)
+	known.step(false)
+	known.step(false)
+	check(known.nodes[1].isolated and known.outbreak.detected == 1, "Prior strain memory accelerates recognition")
+	known.tick = 3
+	known._infection_tick()
+	check(known.nodes[0].infection == 0, "Quarantine blocks link spread")
+	var parasite = Model.new(4)
+	var clean = Model.new(4)
+	parasite.inject_infection(0,1)
+	parasite._power_tick(false,false)
+	clean._power_tick(false,false)
+	check(parasite.power.used > clean.power.used, "Parasite consumes actual simulated energy")
+	var heat_attack = Model.new(4)
+	heat_attack.inject_infection(0,2)
+	heat_attack._power_tick(false,false)
+	check(heat_attack.nodes[0].heat > clean.nodes[0].heat, "Thermal infection raises temperature")
+	var old_v5 = migration.snapshot()
+	old_v5.version = 5
+	old_v5.erase("outbreak")
+	for n in old_v5.nodes:
+		for field in ["infection","infection_age","isolated","treatment","immunity"]:
+			n.erase(field)
+	check(restored.restore(old_v5) and restored.infected_count() == 0, "v5 migrates clean immune state")
+	var invalid_infection = epidemic.snapshot()
+	invalid_infection.nodes[1].immunity = [9,0]
+	check(not restored.restore(invalid_infection), "Malformed immune memory rejected")
+	# Controlled comparison: same topology, no growth, defense on/off.
+	for world_seed in [11,29,71]:
+		var protected_sim = Model.new(world_seed)
+		var unprotected_sim = Model.new(world_seed)
+		for sim in [protected_sim,unprotected_sim]:
+			for i in range(1,5):
+				sim._add(Vector2i(i,0),i-1,"processor")
+			sim.inject_infection(1,1)
+		for i in range(100):
+			protected_sim.step(false,true)
+			unprotected_sim.step(false,false)
+		print("Immune baseline seed ",world_seed,": defended active=",protected_sim.infected_count()," peak=",protected_sim.outbreak.peak," cleared=",protected_sim.outbreak.recovered," unprotected active=",unprotected_sim.infected_count()," peak=",unprotected_sim.outbreak.peak)
+	var backup_path: String = "user://test-recovery.save"
+	var backup_model = Model.new(90)
+	check(Storage.write(backup_model,backup_path) == OK, "Initial recovery save")
+	var expected_backup: Dictionary = backup_model.snapshot()
+	backup_model.step(false)
+	check(Storage.write(backup_model,backup_path) == OK, "Rotated valid backup")
+	var broken = FileAccess.open(backup_path,FileAccess.WRITE)
+	broken.store_var({"version":-1},false)
+	broken.close()
+	check(Storage.load_into(restored,backup_path) and restored.snapshot() == expected_backup, "Invalid primary falls back to backup")
+	check(Storage.write(backup_model,backup_path) == OK, "Write after primary corruption")
+	check(Storage._load_one(restored,backup_path+".bak") and restored.snapshot() == expected_backup, "Corrupt primary never overwrites good backup")
+	for suffix in ["",".bak",".tmp",".bak.tmp"]:
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(backup_path+suffix))
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

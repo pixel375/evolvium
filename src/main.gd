@@ -31,6 +31,7 @@ var ticks_window: int = 0
 var window_time: float = 0.0
 var measured_tps: float = 0.0
 var performance_picker: OptionButton
+var infection_picker: OptionButton
 
 func _ready() -> void:
 	var fresh = Model.new(int(Time.get_unix_time_from_system()))
@@ -67,6 +68,13 @@ func _ready() -> void:
 	column.add_child(experiment)
 	_button(experiment, "Disable selected", func(): model.damage(selected))
 	recycle_button = _button(experiment,"Dismantle leaf",_dismantle)
+	var infection_row = HBoxContainer.new()
+	column.add_child(infection_row)
+	infection_picker = OptionButton.new()
+	infection_picker.add_item("Parasite",1)
+	infection_picker.add_item("Thermal",2)
+	infection_row.add_child(infection_picker)
+	_button(infection_row,"Inject simulation virus",_inject)
 	var controls = HBoxContainer.new()
 	column.add_child(controls)
 	performance_picker = OptionButton.new()
@@ -76,7 +84,7 @@ func _ready() -> void:
 	performance_picker.item_selected.connect(func(index): budget = [2000,6000,10000,14000][index])
 	controls.add_child(performance_picker)
 	var overlay_picker = OptionButton.new()
-	for name in ["Circuit","Heat","Energy","Health","Resources"]:
+	for name in ["Circuit","Heat","Energy","Health","Resources","Infection"]:
 		overlay_picker.add_item(name)
 	overlay_picker.item_selected.connect(func(index): overlay = index)
 	controls.add_child(overlay_picker)
@@ -114,6 +122,10 @@ func _fabrication_request(mode: String) -> void:
 	var kind: String = blueprint_picker.get_item_metadata(blueprint_picker.selected)
 	var ok: bool = model.queue_fabrication(kind) if mode == "fabricate" else model.queue_install(kind,selected,mode == "replace")
 	status.text = "Job queued" if ok else "Cannot queue: check resources, blueprint, selection and compatibility"
+
+func _inject() -> void:
+	var ok: bool = model.inject_infection(selected,infection_picker.get_selected_id())
+	status.text = "Simulated infection injected" if ok else "Select a healthy, uninfected component"
 
 func _set_speed(value: float) -> void:
 	max_mode = false
@@ -167,6 +179,7 @@ func _refresh() -> void:
 	hud.text += "\nFe %d C %d Co %d Ni %d | %.1f ticks/s%s" % [model.stock[3],model.stock[4],model.stock[5],model.stock[6],measured_tps," MAX" if max_mode else ""]
 	hud.text += "\nPower %.1f generated | %.1f used | %.1f stored" % [model.power.generated,model.power.used,model.power.stored_after]
 	hud.text += "\nBlueprints: %d | MK II research: %d/%d trials" % [6 if model.blueprint_unlocked("processor_mk2") else 5, model.research.trial_samples, Model.RESEARCH_SAMPLES]
+	hud.text += "\nInfected %d | Detected %d | Recovered %d | Last peak %d" % [model.infected_count(),model.outbreak.detected,model.outbreak.recovered,model.outbreak.last_peak]
 	for i in range(blueprint_picker.item_count):
 		var kind: String = blueprint_picker.get_item_metadata(i)
 		blueprint_picker.set_item_disabled(i,not model.blueprint_unlocked(kind))
@@ -191,6 +204,9 @@ func _refresh() -> void:
 		var n: Dictionary = model.nodes[selected]
 		inspect.text = "#%d %s | Health %.0f%% | Heat %.1f | Supply %.2f\nAge %d ticks | Work %d | Charge %.1f" % [
 			n.id,n.kind,n.health,n.heat,n.energy,model.tick-n.born,n.work,n.charge]
+		inspect.text += "\n%s%s | Immune memory P:%d T:%d" % [Model.INFECTION_NAMES[n.infection]," / quarantined" if n.isolated else "",n.immunity[0],n.immunity[1]]
+		if n.isolated:
+			inspect.text += " (%d/%d treatment)" % [n.treatment,Model.TREATMENT_TICKS]
 		var vein: Array = model.deep_deposits.get(n.pos,model.deposits.get(n.pos,[]))
 		if not vein.is_empty():
 			inspect.text += "\nDeposit: %s (%d remaining)" % [Model.MATERIALS[vein[0]],vein[1]]
@@ -258,6 +274,12 @@ func _draw() -> void:
 				var vein: Array = model.deep_deposits.get(n.pos,model.deposits.get(n.pos,[]))
 				var colors = ["#cd8751","#a1b7f1","#c4cad4","#a27f69","#888888","#4775ed","#7fc6a0"]
 				color = Color(colors[vein[0]]) if not vein.is_empty() and vein[1]>0 else Color("#354652")
+			5:
+				color = Color("#40535e") if n.infection == 0 else Color("#ef465b")
+				if n.isolated:
+					color = Color("#efb75b")
+				elif n.infection == 0 and (n.immunity[0] > 0 or n.immunity[1] > 0):
+					color = Color("#5ce5aa")
 		if n.health <= 0.0 and overlay != 3:
 			color = Color("#8c3c42")
 		var size: float = 25.0 if n.kind == "core" else 13.0

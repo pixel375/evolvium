@@ -1,7 +1,11 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 5
+const VERSION = 6
+const INFECTION_NAMES = ["Clean","Parasite","Thermal"]
+const IMMUNE_ENERGY = 0.6
+const TREATMENT_TICKS = 8
+const OUTBREAK_START = {"started":-1,"last_duration":0,"peak":0,"last_peak":0,"cases":0,"detected":0,"recovered":0,"outbreaks":0}
 const MAX_JOBS = 8
 const BUILD_ENERGY = 0.35
 const FABRICATE_TICKS = 100
@@ -40,6 +44,7 @@ var radius: float = 0.0
 var research: Dictionary = RESEARCH_START.duplicate()
 var inventory: Dictionary = {}
 var jobs: Array = []
+var outbreak: Dictionary = OUTBREAK_START.duplicate()
 # Diagnostics for the last completed power tick; not inputs to future ticks.
 var power: Dictionary = {"generated": 0.0, "stored_before": 0.0, "stored_after": 0.0, "used": 0.0, "lost": 0.0, "unused": 0.0}
 
@@ -53,7 +58,8 @@ func _add(pos: Vector2i, parent: int, kind: String) -> void:
 	nodes.append({"id": id, "pos": pos, "parent": parent, "kind": kind, "health": 100.0,
 		"heat": 20.0, "energy": 0.0, "born": tick, "work": 0, "charge": 0.0,
 		"tasks": [0, 0], "completed": [0, 0], "policy": [0.0,0.0,0.0,0.0,0.0,0.0],
-		"trials": [0,0,0,0,0,0], "action": 1, "retired": false})
+		"trials": [0,0,0,0,0,0], "action": 1, "retired": false,
+		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0]})
 	# Inherit estimates, never the parent’s observation counts or completed work.
 	if parent >= 0 and is_processor(kind) and is_processor(nodes[parent].kind):
 		for i in range(6):
@@ -196,6 +202,7 @@ func _finish_construction() -> void:
 		var old_cost: Array = COST[n.kind]
 		for i in range(old_cost.size()-1):
 			stock[i] += int(floor(float(old_cost[i+1]) * 0.5 * n.health / 100.0))
+		_clear_infection(n,false)
 		n.kind = job.kind
 		n.health = 100.0
 		n.heat = 20.0
@@ -304,6 +311,101 @@ func _record_trial(n: Dictionary, experimental: bool, energy: float) -> void:
 			research.discovered_tick = tick
 			_log("Discovered efficient processor MK II (%.1f%% energy saving)" % [100.0 * (1.0-trial/standard)])
 
+# Fictional infections are integer states on simulated components only.
+# No executable payloads, external networking or host interaction.
+func infected_count() -> int:
+	var count: int = 0
+	for n in nodes:
+		if not n.retired and n.infection > 0:
+			count += 1
+	return count
+
+func _infect(id: int, strain: int) -> bool:
+	if id < 0 or id >= nodes.size() or strain < 1 or strain >= INFECTION_NAMES.size():
+		return false
+	var n: Dictionary = nodes[id]
+	if n.retired or n.health <= 0.0 or n.infection != 0:
+		return false
+	if outbreak.started < 0:
+		outbreak.started = tick
+		outbreak.peak = 0
+		outbreak.outbreaks += 1
+	n.infection = strain
+	n.infection_age = 0
+	n.isolated = false
+	n.treatment = 0
+	outbreak.cases += 1
+	return true
+
+func inject_infection(id: int, strain: int) -> bool:
+	if not _infect(id,strain):
+		return false
+	_log("Experiment: %s infection at #%d" % [INFECTION_NAMES[strain],id])
+	outbreak.peak = maxi(outbreak.peak,infected_count())
+	return true
+
+func _clear_infection(n: Dictionary, recovered: bool) -> void:
+	if n.infection > 0 and recovered:
+		var slot: int = n.infection-1
+		n.immunity[slot] = mini(3,n.immunity[slot]+1)
+		outbreak.recovered += 1
+		_log("Recovered #%d; %s memory %d" % [n.id,INFECTION_NAMES[n.infection],n.immunity[slot]])
+	n.infection = 0
+	n.infection_age = 0
+	n.isolated = false
+	n.treatment = 0
+
+func _infection_tick(defense: bool = true) -> void:
+	if outbreak.started < 0:
+		return
+	for n in nodes:
+		if n.infection == 0:
+			continue
+		if n.retired or n.health <= 0.0:
+			_clear_infection(n,false)
+			continue
+		n.infection_age += 1
+		# Previously recovered strains are recognized sooner on that component.
+		var delay: int = maxi(2,7-2*int(n.immunity[n.infection-1]))
+		if defense and not n.isolated and n.infection_age >= delay:
+			n.isolated = true
+			outbreak.detected += 1
+			_log("Quarantined #%d (%s)" % [n.id,INFECTION_NAMES[n.infection]])
+	if tick % 3 == 0:
+		# Capture candidates before applying: no same-tick cascade.
+		var pending: Dictionary = {}
+		for n in nodes:
+			if n.retired or n.health <= 0.0 or n.parent < 0:
+				continue
+			var p: Dictionary = nodes[n.parent]
+			if p.retired or p.health <= 0.0 or n.isolated or p.isolated:
+				continue
+			var source: Dictionary
+			var target: Dictionary
+			if n.infection > 0 and p.infection == 0:
+				source = n
+				target = p
+			elif p.infection > 0 and n.infection == 0:
+				source = p
+				target = n
+			else:
+				continue
+			if pending.has(target.id):
+				continue
+			var chance: float = 0.50 / (1.0 + float(target.immunity[source.infection-1]))
+			if rng.randf() < chance:
+				pending[target.id] = source.infection
+		for id in pending:
+			_infect(id,pending[id])
+	outbreak.peak = maxi(outbreak.peak,infected_count())
+
+func _outbreak_finish() -> void:
+	if outbreak.started >= 0 and infected_count() == 0:
+		outbreak.last_duration = tick-outbreak.started
+		outbreak.last_peak = outbreak.peak
+		outbreak.started = -1
+		_log("Outbreak ended: %d ticks, peak %d" % [outbreak.last_duration,outbreak.last_peak])
+
 func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 	var incoming: Array[float] = []
 	incoming.resize(nodes.size())
@@ -352,6 +454,19 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 		var used: float = minf(remaining, 0.15)
 		remaining -= used
 		var loss: float = 0.0
+		var infection_heat: float = 0.0
+		if n.infection > 0:
+			var drain: float = minf(remaining,0.85 if n.infection == 1 else 0.35)
+			remaining -= drain
+			used += drain
+			if n.infection == 2:
+				infection_heat = drain * 4.0
+			if n.isolated and remaining >= IMMUNE_ENERGY:
+				remaining -= IMMUNE_ENERGY
+				used += IMMUNE_ENERGY
+				n.treatment += 1
+				if n.treatment >= TREATMENT_TICKS:
+					_clear_infection(n,true)
 		# Cooling effect is applied to the parent on the following tick,
 		# only when the cooler had enough incoming energy to pay its cost.
 		if n.kind == "cooler" and remaining >= 0.5:
@@ -372,7 +487,7 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 		var processing: bool = is_processor(n.kind)
 		var experimental: bool = false
 		var eligible: bool = false
-		if processing:
+		if processing and not n.isolated:
 			_queue_tasks(n, children[id].size())
 			action = _choose_action(n, remaining, adaptive)
 			n.action = action
@@ -390,11 +505,11 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 			if eligible and completed == 1:
 				_record_trial(n, experimental, work_cost)
 		# Every powered component can access its local deposit in this prototype.
-		if tick % 3 == 0 and remaining >= 0.25:
+		if not n.isolated and tick % 3 == 0 and remaining >= 0.25:
 			remaining -= 0.25
 			used += 0.25
 			_mine(n.pos)
-		var build_cost: float = _construction_energy(id,remaining)
+		var build_cost: float = 0.0 if n.isolated else _construction_energy(id,remaining)
 		remaining -= build_cost
 		used += build_cost
 		var link_loss: float = 0.0
@@ -409,8 +524,8 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 		power.lost += loss + link_loss
 		# Heat is driven by local consumption, transmission loss and generation.
 		var retention: float = 0.70 if id == 0 else 0.86
-		n.heat = maxf(20.0,20.0 + (n.heat - 20.0) * retention + used * 0.8 + (loss + link_loss) * 1.2 + generated * 0.12 - cooling[id])
-		if processing and adaptive:
+		n.heat = maxf(20.0,20.0 + (n.heat - 20.0) * retention + used * 0.8 + (loss + link_loss) * 1.2 + generated * 0.12 + infection_heat - cooling[id])
+		if processing and adaptive and not n.isolated:
 			# Prototype trials do not contaminate estimates for standard actions.
 			if not experimental:
 				_learn(n, context, action, completed, work_cost, before_heat)
@@ -420,10 +535,12 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true) -> void:
 				_log("Component #%d failed" % id)
 		power.stored_after += n.charge
 
-func step(allow_growth: bool = true) -> void:
+func step(allow_growth: bool = true, defense: bool = true) -> void:
 	tick += 1
+	_infection_tick(defense)
 	_power_tick()
 	_finish_construction()
+	_outbreak_finish()
 	# A repair reserve is protected from autonomous expansion.
 	if tick % 8 == 0 and bits >= REPAIR_BITS and stock[0] >= REPAIR_COPPER:
 		for n in nodes:
@@ -439,7 +556,7 @@ func step(allow_growth: bool = true) -> void:
 		return
 	for attempt in range(mini(32, nodes.size()*4)):
 		var parent: Dictionary = nodes[rng.randi_range(0, nodes.size()-1)]
-		if parent.retired or parent.health <= 0.0 or parent.energy < 0.5:
+		if parent.retired or parent.isolated or parent.health <= 0.0 or parent.energy < 0.5:
 			continue
 		var pos: Vector2i = parent.pos + DIRECTIONS[rng.randi_range(0,3)]
 		if occupied.has(pos) or _reserved_position(pos):
@@ -483,6 +600,7 @@ func dismantle(id: int) -> bool:
 	for i in range(recipe.size()-1):
 		stock[i] += int(floor(float(recipe[i+1])*0.5*n.health/100.0))
 	var discarded: float = n.charge
+	_clear_infection(n,false)
 	n.retired = true
 	n.health = 0.0
 	n.energy = 0.0
@@ -504,14 +622,15 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true)}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate()}
 
 func restore(data: Dictionary) -> bool:
 	var legacy: bool = data.get("version") == 1
 	var old_schema: bool = legacy or data.get("version") == 2
 	var old_inventory: bool = old_schema or data.get("version") == 3
 	var old_resources: bool = old_inventory or data.get("version") == 4
-	if (not old_resources and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_immune: bool = old_resources or data.get("version") == 5
+	if (not old_immune and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -594,6 +713,26 @@ func restore(data: Dictionary) -> bool:
 					return false
 		if n.completed[0] + n.completed[1] != n.work or not n.get("action") is int or n.action < 0 or n.action > 2:
 			return false
+		if old_immune:
+			n.infection = 0
+			n.infection_age = 0
+			n.isolated = false
+			n.treatment = 0
+			n.immunity = [0,0]
+		for key in ["infection","infection_age","treatment"]:
+			if not n.get(key) is int or n[key] < 0:
+				return false
+		if n.infection >= INFECTION_NAMES.size() or n.treatment >= TREATMENT_TICKS or not n.get("isolated") is bool:
+			return false
+		if not n.get("immunity") is Array or n.immunity.size() != 2:
+			return false
+		for level in n.immunity:
+			if not level is int or level < 0 or level > 3:
+				return false
+		if n.infection == 0 and (n.infection_age != 0 or n.isolated or n.treatment != 0):
+			return false
+		if n.infection > 0 and (n.retired or n.infection_age > data.tick or (not n.isolated and n.treatment != 0)):
+			return false
 		if n.retired:
 			if n.health != 0.0 or n.energy != 0.0 or n.charge != 0.0:
 				return false
@@ -660,6 +799,22 @@ func restore(data: Dictionary) -> bool:
 					return false
 				replacements[job.target] = true
 		next_jobs = data.jobs.duplicate(true)
+	var next_outbreak: Dictionary = OUTBREAK_START.duplicate()
+	if not old_immune:
+		if not data.get("outbreak") is Dictionary:
+			return false
+		for key in OUTBREAK_START:
+			if not data.outbreak.get(key) is int or data.outbreak[key] < (-1 if key == "started" else 0):
+				return false
+			next_outbreak[key] = data.outbreak[key]
+		var active: int = 0
+		for n in incoming:
+			if n.infection > 0:
+				active += 1
+		if next_outbreak.started > data.tick or next_outbreak.peak < active or next_outbreak.cases < active or next_outbreak.recovered > next_outbreak.cases or next_outbreak.detected > next_outbreak.cases:
+			return false
+		if active > 0 and next_outbreak.started < 0:
+			return false
 	seed_value = data.seed
 	rng.seed = seed_value
 	rng.state = data.rng
@@ -677,6 +832,7 @@ func restore(data: Dictionary) -> bool:
 	research = next_research
 	inventory = next_inventory
 	jobs = next_jobs
+	outbreak = next_outbreak
 	occupied = index
 	radius = bound
 	return true
