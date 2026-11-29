@@ -1,7 +1,10 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 18
+const VERSION = 19
+const GROWTH_CANDIDATES = 12
+const GROWTH_MIN_LINK = 0.35
+const DIAGNOSTIC_SCAN_INTERVAL = 9
 const TREASURY_BASE = 150
 const TREASURY_PER_CHIP = 8
 const SERVICE_INTERVAL = 30
@@ -133,6 +136,9 @@ var emergency_surveys: int = 0
 var reclaimed_leaves: int = 0
 var withheld_bits: int = 0
 var service_total: int = 0
+var diagnostic_surveys: int = 0
+var growth_decision: String = "Observing frontier"
+var growth_outgoing = PackedFloat64Array()
 var emergency_survey_id: int = -1
 # Transient cooperative tick state; never serialized mid-tick.
 var step_pending: bool = false
@@ -701,6 +707,22 @@ func _queue_tasks(n: Dictionary, live_children: int) -> void:
 func treasury_target() -> int:
 	return TREASURY_BASE+TREASURY_PER_CHIP*occupied.size()
 
+# A completed diagnostic can map one adjacent surface site, without
+# collecting ore. Mapping uses the task's already-paid processor energy.
+# Only autonomous/live ticks request surveys; isolated benchmarks do not.
+func _diagnostic_survey(n: Dictionary) -> void:
+	if not power_prospect or (tick+n.id)%DIAGNOSTIC_SCAN_INTERVAL != 0:
+		return
+	var start: int = posmod(int(tick/DIAGNOSTIC_SCAN_INTERVAL)+n.id,4)
+	for offset in range(4):
+		var pos: Vector2i = n.pos+DIRECTIONS[(start+offset)%4]
+		if occupied.has(pos) or deposits.has(pos):
+			continue
+		deposits[pos] = _surface_vein(pos)
+		deposit_spatial.put(pos,0)
+		diagnostic_surveys += 1
+		return
+
 func _complete_tasks(n: Dictionary, capacity: int) -> int:
 	var done: int = 0
 	for i in range(capacity):
@@ -709,6 +731,8 @@ func _complete_tasks(n: Dictionary, capacity: int) -> int:
 			break
 		n.tasks[kind] -= 1
 		n.completed[kind] += 1
+		if kind == 0:
+			_diagnostic_survey(n)
 		done += 1
 	n.work += done
 	work_total += done
@@ -922,6 +946,8 @@ func _power_begin(adaptive: bool, allow_research: bool, allow_prospect: bool) ->
 	child_supply.fill(0.0)
 	cooling_buffer.resize(count)
 	cooling_buffer.fill(0.0)
+	growth_outgoing.resize(count)
+	growth_outgoing.fill(0.0)
 	power = {"generated": 0.0, "stored_before": 0.0, "stored_after": 0.0, "used": 0.0, "lost": 0.0, "unused": 0.0}
 	power_cursor = 0
 	power_phase = 1
@@ -1059,7 +1085,7 @@ func _power_advance(limit: int) -> bool:
 			elif extended and stock[0] <= REPAIR_COPPER and remaining >= SURVEY_ENERGY and tick % 15 == 0 and _survey_copper(n):
 				remaining -= SURVEY_ENERGY
 				used += SURVEY_ENERGY
-		if id == emergency_survey_id and not n.isolated and n.infection == 0 and stock[0] <= REPAIR_COPPER and remaining >= SURVEY_ENERGY and _survey_copper(n,n.kind == "extractor"):
+		if id == emergency_survey_id and not n.isolated and n.infection == 0 and stock[0] <= COPPER_PRESSURE and remaining >= SURVEY_ENERGY and _survey_copper(n,n.kind == "extractor"):
 			remaining -= SURVEY_ENERGY
 			used += SURVEY_ENERGY
 			emergency_surveys += 1
@@ -1073,6 +1099,7 @@ func _power_advance(limit: int) -> bool:
 			var share_cost: float = _share_experience(n,remaining)
 			remaining -= share_cost
 			used += share_cost
+		growth_outgoing[id] = remaining
 		var link_loss: float = 0.0
 		if child_counts[id] > 0:
 			var sent: float = remaining
@@ -1262,7 +1289,7 @@ func step(allow_growth: bool = true, defense: bool = true) -> void:
 # A long shortage triggers a single rotating frontier survey, not an
 # unbounded scan of the map. The actual extraction must pay power later.
 func _emergency_candidate() -> int:
-	if copper_drought < SCARCITY_WAIT or stock[0] > REPAIR_COPPER or tick % EMERGENCY_SURVEY_INTERVAL != 0:
+	if copper_drought < SCARCITY_WAIT or stock[0] > COPPER_PRESSURE or tick % EMERGENCY_SURVEY_INTERVAL != 0:
 		return -1
 	var start: int = posmod(int(tick/EMERGENCY_SURVEY_INTERVAL),nodes.size())
 	for offset in range(mini(32,nodes.size())):
@@ -1321,33 +1348,86 @@ func _finish_step(allow_growth: bool) -> void:
 				break
 	if not allow_growth or tick % 3 != 0:
 		return
-	for attempt in range(mini(32, nodes.size()*4)):
-		var parent: Dictionary = nodes[rng.randi_range(0, nodes.size()-1)]
-		if parent.retired or parent.isolated or parent.health <= 0.0 or parent.energy < 0.5:
+	_grow_frontier()
+
+# Evaluate a bounded set of candidate sites with the last completed
+# power pass, actual local links and discovered material information.
+# An estimate is not a reservation; future supply can still fluctuate.
+func _growth_supply(parent: Dictionary) -> float:
+	var id: int = parent.id
+	if id >= growth_outgoing.size():
+		return 0.0
+	var links: int = 1
+	for direction in DIRECTIONS:
+		var neighbor: int = occupied.get(parent.pos+direction,-1)
+		if neighbor >= 0 and nodes[neighbor].parent == id and nodes[neighbor].health > 0.0:
+			links += 1
+	var share: float = growth_outgoing[id]/float(links)
+	return minf(share,REGULATOR_LIMIT)*REGULATOR_EFFICIENCY if parent.kind == "regulator" else share*LINK_EFFICIENCY
+
+func _growth_candidate(parent: Dictionary, pos: Vector2i) -> Dictionary:
+	if parent.retired or parent.isolated or parent.health <= 0.0 or parent.infection != 0 or occupied.has(pos) or _reserved_position(pos):
+		return {}
+	var supply: float = _growth_supply(parent)
+	var reason: String = "usable power"
+	var choices: Array = []
+	var known: Array = deposits.get(pos,[])
+	var copper_site: bool = not known.is_empty() and known[0] == 0 and known[1] > 0
+	if supply < GROWTH_MIN_LINK:
+		# An independent generator only powers its own downstream
+		# frontier. Never add another starving ordinary load.
+		# Avoid splitting a functioning branch below its minimum.
+		if parent.energy < 0.5 or _has_power_child(parent.id) or not _can_build("generator"):
+			return {}
+		for direction in DIRECTIONS:
+			var adjacent: int = occupied.get(parent.pos+direction,-1)
+			if adjacent >= 0 and nodes[adjacent].parent == parent.id and nodes[adjacent].health > 0.0:
+				return {}
+		choices = ["generator"]
+		reason = "independent frontier power"
+	elif parent.heat > 42.0:
+		choices = ["cooler","resistor"]
+		reason = "thermal support"
+	elif outbreak.started >= 0 and supply >= 0.8 and _can_build("security") and rng.randf() < 0.20:
+		choices = ["security"]
+		reason = "defensive support"
+	elif stock[0] <= COPPER_PRESSURE and supply >= 1.0 and (copper_site or rng.randf() < 0.55):
+		choices = ["extractor","collector","resistor"]
+		reason = "copper shortage"
+	elif supply < 2.5:
+		choices = ["collector","resistor"]
+		reason = "limited frontier supply"
+	else:
+		var processor: String = "processor_mk2" if blueprint_unlocked("processor_mk2") else "processor"
+		choices = ["collector",processor,"processor","capacitor"] if rng.randf() < 0.25 else [processor,"processor","collector","capacitor"]
+	# Respect actual recipe affordability and protected emergency reserve.
+	for kind in choices:
+		if not _can_build(kind):
 			continue
-		var pos: Vector2i = parent.pos + DIRECTIONS[rng.randi_range(0,3)]
-		if occupied.has(pos) or _reserved_position(pos):
-			continue
-		var kind: String = "processor"
-		if outbreak.started >= 0 and parent.infection == 0 and _can_build("security") and rng.randf() < 0.25:
-			kind = "security"
-		elif parent.heat > 42.0:
-			kind = "cooler" if _can_build("cooler") else "resistor"
-		elif stock[0] <= 8 and _can_build("extractor") and rng.randf() < 0.25:
-			kind = "extractor"
-		elif parent.energy < 3.0 or rng.randf() < 0.22:
-			kind = "collector"
-		elif rng.randf() < 0.15:
-			kind = "capacitor"
-		# Alternative affordable designs can keep expansion going.
-		if kind == "processor" and blueprint_unlocked("processor_mk2"):
-			kind = "processor_mk2"
-		for candidate in [kind, "processor", "collector", "capacitor", "resistor"]:
-			if _can_build(candidate):
-				_pay(candidate)
-				_add(pos, parent.id, candidate)
-				_log("Built %s #%d" % [candidate, nodes.size()-1])
-				return
+		var score: float = minf(supply,6.0)*0.6 + parent.health/100.0
+		score += 2.0 if copper_site and stock[0] <= COPPER_PRESSURE else 0.0
+		score += 1.25 if kind == "extractor" and stock[0] <= COPPER_PRESSURE else 0.0
+		score += 1.0 if kind == "cooler" or kind == "generator" else 0.0
+		score += 0.25 if known.is_empty() else 0.0
+		score -= 0.5 if not known.is_empty() and known[1] == 0 else 0.0
+		return {"parent":parent.id,"pos":pos,"kind":kind,"score":score,"reason":reason}
+	return {}
+
+func _grow_frontier() -> void:
+	var best: Dictionary = {}
+	for attempt in range(mini(GROWTH_CANDIDATES,nodes.size()*4)):
+		var parent: Dictionary = nodes[rng.randi_range(0,nodes.size()-1)]
+		var pos: Vector2i = parent.pos+DIRECTIONS[rng.randi_range(0,3)]
+		var proposal: Dictionary = _growth_candidate(parent,pos)
+		if not proposal.is_empty() and (best.is_empty() or proposal.score > best.score):
+			best = proposal
+	if best.is_empty():
+		growth_decision = "No affordable powered frontier in sample"
+		return
+	_pay(best.kind)
+	_add(best.pos,best.parent,best.kind)
+	growth_decision = "%s · %s" % [best.kind,best.reason]
+	_log("Built %s #%d: %s" % [best.kind,nodes.size()-1,best.reason])
 
 # Dismantling is deliberately leaf-only until safe rerouting exists.
 # Retired records retain immutable IDs and historical work; no live child or
@@ -1403,7 +1483,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -1425,7 +1505,8 @@ func restore(data: Dictionary) -> bool:
 	var old_sharing: bool = old_evolution or data.get("version") == 15
 	var old_scarcity: bool = old_sharing or data.get("version") == 16
 	var old_economy: bool = old_scarcity or data.get("version") == 17
-	if (not old_economy and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_frontier: bool = old_economy or data.get("version") == 18
+	if (not old_frontier and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -1838,6 +1919,13 @@ func restore(data: Dictionary) -> bool:
 			return false
 		next_withheld = data.withheld_bits
 		next_service = data.service_total
+	var next_diagnostic_surveys: int = 0
+	var next_growth_decision: String = "Observing frontier"
+	if not old_frontier:
+		if not data.get("diagnostic_surveys") is int or data.diagnostic_surveys < 0 or data.diagnostic_surveys > data.work or not data.get("growth_decision") is String or data.growth_decision.length() > 160:
+			return false
+		next_diagnostic_surveys = data.diagnostic_surveys
+		next_growth_decision = data.growth_decision
 	seed_value = data.seed
 	rng.seed = seed_value
 	rng.state = data.rng
@@ -1874,6 +1962,9 @@ func restore(data: Dictionary) -> bool:
 	reclaimed_leaves = next_reclaimed
 	withheld_bits = next_withheld
 	service_total = next_service
+	diagnostic_surveys = next_diagnostic_surveys
+	growth_decision = next_growth_decision
+	growth_outgoing.clear()
 	emergency_survey_id = -1
 	returned_total = next_returned
 	returned_parts = next_returned_parts

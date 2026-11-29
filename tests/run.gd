@@ -1066,6 +1066,42 @@ func _initialize() -> void:
 	pressure.copper_drought = 20
 	pressure._finish_step(true)
 	check(pressure.copper_drought == 19,"Brief recovery reduces rather than erases pressure")
+	# Actual diagnostic completion maps one finite surface deposit.
+	var mapping = Model.new(123)
+	mapping.tick = Model.DIAGNOSTIC_SCAN_INTERVAL
+	mapping.power_prospect = true
+	mapping.nodes[0].tasks = [1,0]
+	var before_map: Array = mapping.stock.duplicate()
+	check(mapping._complete_tasks(mapping.nodes[0],1) == 1 and mapping.diagnostic_surveys == 1,"Completed diagnostic maps a site")
+	check(mapping.deposits.size() == 1 and mapping.stock == before_map,"Mapping reveals a finite deposit without granting material")
+	check(mapping._complete_tasks(mapping.nodes[0],1) == 0 and mapping.diagnostic_surveys == 1,"No mapping without work")
+	# Controlled frontier choices use actual outgoing power, not input
+	# energy alone. Force a known copper deposit without RNG dependence.
+	var frontier = Model.new(44)
+	frontier.stock = [8,40,40,40,40,40,40]
+	frontier.bits = 150
+	frontier.growth_outgoing.resize(1)
+	frontier.growth_outgoing[0] = 5.0
+	frontier.nodes[0].energy = 18.0
+	frontier.deposits[Vector2i.RIGHT] = [0,3]
+	var proposal: Dictionary = frontier._growth_candidate(frontier.nodes[0],Vector2i.RIGHT)
+	check(not proposal.is_empty() and proposal.kind == "extractor" and proposal.reason == "copper shortage","Known copper and shortage prioritize extraction")
+	frontier._add(Vector2i.LEFT,0,"processor")
+	frontier.growth_outgoing[0] = 0.2
+	check(frontier._growth_candidate(frontier.nodes[0],Vector2i.RIGHT).is_empty(),"Reject new load on already starved branch")
+	frontier.growth_outgoing.resize(2)
+	frontier.growth_outgoing[1] = 0.2
+	frontier.nodes[1].energy = 1.0
+	var independent_proposal: Dictionary = frontier._growth_candidate(frontier.nodes[1],Vector2i(-2,0))
+	check(not independent_proposal.is_empty() and independent_proposal.kind == "generator","Low-powered unbranched frontier considers independent generation")
+	frontier.stock[0] = Model.REPAIR_COPPER
+	check(frontier._growth_candidate(frontier.nodes[1],Vector2i(-2,0)).is_empty(),"Planning cannot spend emergency reserve")
+	check(restored.restore(mapping.snapshot()) and restored.snapshot() == mapping.snapshot(),"Mapped discovery counters persist")
+	var v18 = mapping.snapshot()
+	v18.version = 18
+	v18.erase("diagnostic_surveys")
+	v18.erase("growth_decision")
+	check(restored.restore(v18) and restored.diagnostic_surveys == 0 and restored.deposits == mapping.deposits,"v18 migration preserves existing deposits")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

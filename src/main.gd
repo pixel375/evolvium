@@ -600,6 +600,7 @@ func _refresh() -> void:
 	growth_status.text = "Copper pressure %d · Surveys %d · Reclaimed %d" % [model.copper_drought,model.emergency_surveys,model.reclaimed_leaves]
 	growth_status.text += "\nTreasury target %d Bits · %s" % [model.treasury_target(),"Issuance paused (balance retained)" if model.bits >= model.treasury_target() else "Issuing for completed work"]
 	growth_status.text += "\nPreventive services %d" % model.service_total
+	growth_status.text += "\nFrontier: %s\nMapped sites %d" % [model.growth_decision,model.diagnostic_surveys]
 	details.text = "Tick CPU %.2f ms · Draw CPU %.2f ms\nRendered %d · Repairs %d\nProspected %d · Reroutes %d\nHubs %d · Auto orders %d\nPower plans %d · Built %d\nDetected %d · Recovered %d\nVariants %d · Extra care %d\nPeer lessons %d/%d" % [last_tick_ms,draw_ms,drawn_items,model.repairs,model.prospect_total,model.reroutes,model.hub_stock.size(),model.auto_orders,model.power_regions.size(),model.power_builds,model.outbreak.detected,model.outbreak.recovered,model.mutation_total,model.intensive_total,model.peer_learned,model.peer_sent]
 	details.text += "\nUnissued work rewards %d · Preventive services %d" % [model.withheld_bits,model.service_total]
 	if tabs.current_tab == 3:
