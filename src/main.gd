@@ -100,6 +100,16 @@ var stock_parts: Dictionary = {}
 var stock_summary: Label
 var order_cards: Array[Dictionary] = []
 var selection_card: Label
+var craft_quantity: int = 1
+var quantity_label: Label
+var quantity_minus: Button
+var quantity_plus: Button
+var placement_mode: bool = false
+var placement_button: Button
+var catalog_filter: LineEdit
+var catalog_groups: Array[Dictionary] = []
+var stock_owned_only: bool = false
+var owned_button: Button
 
 func _ready() -> void:
 	_install_input_actions()
@@ -217,7 +227,10 @@ func _ready() -> void:
 	_section(data,"HISTORY")
 	history_label = _label(data)
 	_make_stock(_page("Stock"))
-	tabs.tab_changed.connect(func(_index): _refresh_if_ready())
+	tabs.tab_changed.connect(func(index):
+		if index != 1:
+			placement_mode = false
+		_refresh_if_ready())
 	_refresh()
 	pause_button.grab_focus()
 
@@ -265,6 +278,11 @@ func _workshop_page(parent: VBoxContainer) -> VBoxContainer:
 	return page
 
 func _show_workshop(mode: int) -> void:
+	if mode != 1:
+		placement_mode = false
+	var focused: Control = get_viewport().gui_get_focus_owner()
+	if focused != null and workshop_pages[workshop_mode].is_ancestor_of(focused):
+		focused.release_focus()
 	workshop_mode = mode
 	for i in range(workshop_pages.size()):
 		workshop_pages[i].visible = i == mode
@@ -288,11 +306,19 @@ func _make_workshop(parent: VBoxContainer) -> void:
 		workshop_nav.append(button)
 	var catalog = _workshop_page(parent)
 	_section(catalog,"CHOOSE A BLUEPRINT")
-	_label(catalog).text = "Select a component to see its purpose, materials and installation cost."
+	catalog_filter = LineEdit.new()
+	catalog_filter.placeholder_text = "Find a component…"
+	catalog_filter.clear_button_enabled = true
+	catalog_filter.custom_minimum_size.y = 38
+	catalog.add_child(catalog_filter)
+	catalog_filter.text_changed.connect(_filter_catalog)
 	for group in [["COMPUTING",["processor","processor_mk2","security"]],["POWER & COOLING",["collector","generator","capacitor","battery","regulator","resistor","cooler"]],["RESOURCES & LOGISTICS",["extractor","hub"]]]:
-		_section(catalog,group[0])
+		var group_box = VBoxContainer.new()
+		catalog.add_child(group_box)
+		_section(group_box,group[0])
+		catalog_groups.append({"box":group_box,"kinds":group[1]})
 		for kind in group[1]:
-			var b: Button = _item_button(catalog,kind,_choose_blueprint.bind(kind))
+			var b: Button = _item_button(group_box,kind,_choose_blueprint.bind(kind))
 			b.tooltip_text = Items.DESCRIPTION[kind]
 			blueprint_cards[kind] = b
 	var craft = _workshop_page(parent)
@@ -316,15 +342,23 @@ func _make_workshop(parent: VBoxContainer) -> void:
 		var value: Label = _label(ingredient)
 		value.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		recipe_rows.append(value)
+	var quantity_row = HBoxContainer.new()
+	craft.add_child(quantity_row)
+	quantity_minus = _button(quantity_row,"−",_change_quantity.bind(-1))
+	quantity_label = _label(quantity_row)
+	quantity_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	quantity_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	quantity_plus = _button(quantity_row,"+",_change_quantity.bind(1))
 	craft_hint = _label(craft)
-	craft_button = _button(craft,"Craft one part",_fabrication_request.bind("fabricate"))
+	craft_button = _order_button(craft,"Craft one part","fabricate")
 	_section(craft,"2   INSTALL ON CIRCUIT")
 	selection_card = _label(craft)
 	site_button = _button(craft,"Next empty socket",_next_socket)
+	placement_button = _button(craft,"Pick socket on circuit",_toggle_placement)
 	place_hint = _label(craft)
-	place_button = _button(craft,"Install part",_fabrication_request.bind("place"))
+	place_button = _order_button(craft,"Install part","place")
 	replace_hint = _label(craft)
-	replace_button = _button(craft,"Upgrade / replace processor",_fabrication_request.bind("replace"))
+	replace_button = _order_button(craft,"Upgrade / replace processor","replace")
 	region_controls = VBoxContainer.new()
 	craft.add_child(region_controls)
 	_section(region_controls,"REGIONAL SUPPLY HUB")
@@ -377,10 +411,46 @@ func _make_stock(parent: VBoxContainer) -> void:
 		label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		stock_materials.append(label)
 	_section(parent,"FINISHED COMPONENTS")
-	_label(parent).text = "Available parts only; reserved and in-transit items appear under Orders."
+	owned_button = _button(parent,"Show owned parts only",_toggle_owned)
+	_label(parent).text = "Available stock; reserved items appear under Orders."
 	for kind in Model.COST:
 		var b: Button = _item_button(parent,kind,_choose_blueprint.bind(kind))
 		stock_parts[kind] = b
+
+func _filter_catalog(query: String) -> void:
+	var needle: String = query.strip_edges().to_lower()
+	for group in catalog_groups:
+		var any: bool = false
+		for kind in group.kinds:
+			var match_text: bool = needle.is_empty() or Items.NAMES[kind].to_lower().contains(needle) or Items.DESCRIPTION[kind].to_lower().contains(needle)
+			blueprint_cards[kind].visible = match_text
+			any = any or match_text
+		group.box.visible = any
+
+func _toggle_owned() -> void:
+	stock_owned_only = not stock_owned_only
+
+func _change_quantity(delta: int) -> void:
+	craft_quantity = clampi(craft_quantity+delta,1,Model.MAX_JOBS)
+
+func _toggle_placement() -> void:
+	placement_mode = not placement_mode
+	if placement_mode:
+		status.text = "Click a green adjacent socket; then confirm Install"
+	else:
+		status.text = "Socket picking cancelled"
+	queue_redraw()
+
+func _order_button(parent: Control, caption: String, mode: String) -> Button:
+	var b = Button.new()
+	b.text = caption
+	b.custom_minimum_size.y = 36
+	parent.add_child(b)
+	b.pressed.connect(func():
+		# Freeze the actual selection shown at the moment of click.
+		var site = socket_preview if mode == "place" else null
+		_run_action(_submit_order.bind(mode,chosen_kind,_craft_worker(),selected,site,craft_quantity)))
+	return b
 
 func _toggle_stock_location() -> void:
 	stock_hub_view = not stock_hub_view
@@ -433,7 +503,9 @@ func _refresh_workshop() -> void:
 	for key in blueprint_cards:
 		var available: bool = model.blueprint_unlocked(key)
 		var button: Button = blueprint_cards[key]
-		button.text = "%s\n%s" % [Items.NAMES[key],"%d parts available" % model.total_parts(key) if available else "Research required"]
+		var caption: String = "%s\n%s" % [Items.NAMES[key],"%d parts available" % model.total_parts(key) if available else "Research required"]
+		if button.text != caption:
+			button.text = caption
 		button.tooltip_text = Items.DESCRIPTION[key]
 	recipe_title.text = Items.NAMES[kind]
 	recipe_icon.texture = Items.texture(kind)
@@ -443,21 +515,26 @@ func _refresh_workshop() -> void:
 	craft_location_button.visible = model.hub_stock.has(selected)
 	craft_location_button.text = "Use selected hub instead" if worker == 0 else "Use core instead"
 	for i in range(recipe_rows.size()):
-		var needed: int = cost[i+1] if i+1 < cost.size() else 0
+		var needed: int = cost[i+1]*craft_quantity if i+1 < cost.size() else 0
 		var row: Control = recipe_rows[i].get_parent()
 		row.visible = needed > 0
 		var available: int = maxi(0,source[i]-(Model.REPAIR_COPPER if worker == 0 and i == 0 else 0))
 		recipe_rows[i].text = "%s  %d / %d%s" % [Model.MATERIALS[i],available,needed,"   Ready" if available >= needed else "   Missing %d" % (needed-available)]
 		recipe_rows[i].modulate = Color("#b6edd2") if available >= needed else Color("#ffb2a5")
-	var blocker: String = model.fabrication_blocker(kind,worker)
-	craft_hint.text = "Materials reserved now; output stays at this factory." if blocker.is_empty() else blocker
+	quantity_label.text = "%d part%s" % [craft_quantity,"s" if craft_quantity != 1 else ""]
+	quantity_minus.disabled = craft_quantity <= 1
+	quantity_plus.disabled = craft_quantity >= Model.MAX_JOBS
+	var blocker: String = model.fabrication_blocker(kind,worker,craft_quantity)
+	craft_hint.text = "%d work units · materials reserved now" % (Model.FABRICATE_TICKS*craft_quantity) if blocker.is_empty() else blocker
 	craft_button.disabled = not blocker.is_empty()
-	craft_button.text = "Craft 1 × %s" % Items.NAMES[kind]
+	craft_button.text = "Craft %d × %s" % [craft_quantity,Items.NAMES[kind]]
 	socket_preview = _socket()
 	var plan: Dictionary = model.installation_preview(kind,selected,false,socket_preview)
 	var swap: Dictionary = model.installation_preview(kind,selected,true)
 	selection_card.text = "Select an anchor chip on the circuit." if selected < 0 or selected >= model.nodes.size() else "Anchor #%d · %s" % [selected,Items.NAMES.get(model.nodes[selected].kind,"Core")]
 	site_button.disabled = socket_preview == null
+	placement_button.disabled = socket_preview == null
+	placement_button.text = "Cancel socket picking" if placement_mode else "Pick socket on circuit"
 	site_button.text = "Socket %s · change" % str(socket_preview) if socket_preview != null else "No empty adjacent socket"
 	place_hint.text = "%d Bits + one part · %d work units · source #%d" % [cost[0],plan.total,plan.source] if plan.reason.is_empty() else "%d Bits + one part · %s" % [cost[0],plan.reason]
 	replace_hint.text = "%d Bits + one part · %d work units" % [cost[0],swap.total] if swap.reason.is_empty() else swap.reason
@@ -487,6 +564,7 @@ func _refresh_workshop() -> void:
 		card.progress.value = job.done
 		var lane: String = "Waiting for earlier order" if model.first_worker_job(job.worker) != i else ("Needs power / repair" if model.nodes[job.worker].health <= 0.0 or model.nodes[job.worker].energy < Model.BUILD_ENERGY or model.nodes[job.worker].isolated else "Active lane")
 		card.info.text = "#%d · %s\n%d / %d work · %d%%" % [job.worker,lane,job.done,job.total,int(100.0*job.done/job.total)]
+		card.cancel.text = "Cancel & refund" if job.done == 0 else ("Scrap started craft" if job.mode == "fabricate" else "Cancel shipment" if job.mode in ["supply","return","return_part"] else "Cancel (return part)")
 		card.cancel.tooltip_text = "Unstarted craft refunds materials; started craft is scrapped. Installation returns the part; Bits refunded only before work starts."
 	cancel_button.disabled = model.jobs.is_empty()
 	cancel_worker_button.disabled = model.first_worker_job(selected) < 0
@@ -501,9 +579,11 @@ func _refresh_stock() -> void:
 	stock_summary.text = "%d / %d raw committed · %d / %d parts committed" % [model.hub_committed(selected),Model.HUB_CAPACITY,model.hub_parts_committed(selected),Model.HUB_PART_CAPACITY] if local else "%d Bits · %d raw units · %d finished parts\n%d Cu and %d Bits reserved for repairs" % [model.bits,model._stock_count(materials),model._part_count(parts),Model.REPAIR_COPPER,Model.REPAIR_BITS]
 	for i in range(stock_materials.size()):
 		stock_materials[i].text = "%s\n%d" % [Model.MATERIALS[i],materials[i]]
+	owned_button.text = "Show all components" if stock_owned_only else "Show owned parts only"
 	for key in stock_parts:
 		var button: Button = stock_parts[key]
 		button.text = "%s\n%d here · %d total" % [Items.NAMES[key],parts.get(key,0),model.total_parts(key)]
+		button.visible = not stock_owned_only or parts.get(key,0) > 0
 
 func _install_input_actions() -> void:
 	var actions: Array = ["circuit_left","circuit_right","circuit_up","circuit_down","circuit_zoom_in","circuit_zoom_out"]
@@ -714,19 +794,22 @@ func _supply_hub() -> void:
 	var ok: bool = reason.is_empty() and model.queue_supply(kind,selected)
 	status.text = "Recipe materials in transit" if ok else reason
 
-func _fabrication_request(mode: String) -> void:
+func _submit_order(mode: String, kind: String, worker: int, anchor: int, site: Variant, quantity: int) -> void:
 	if not _at_boundary():
 		return
-	var kind: String = chosen_kind
-	var worker: int = _craft_worker()
-	var site = socket_preview if mode == "place" else null
-	var reason: String = model.fabrication_blocker(kind,worker) if mode == "fabricate" else model.installation_preview(kind,selected,mode == "replace",site).reason
+	var reason: String = model.fabrication_blocker(kind,worker,quantity) if mode == "fabricate" else model.installation_preview(kind,anchor,mode == "replace",site).reason
 	if not reason.is_empty():
 		status.text = reason
 		return
-	var ok: bool = model.queue_fabrication(kind,worker) if mode == "fabricate" else model.queue_install(kind,selected,mode == "replace",site)
+	# Never silently replace a clicked socket with a different site.
+	if mode == "place" and site == null:
+		status.text = "Choose an empty socket first"
+		return
+	var ok: bool = model.queue_fabrication(kind,worker,quantity) if mode == "fabricate" else model.queue_install(kind,anchor,mode == "replace",site)
 	status.text = "%s queued · see Orders" % Items.NAMES[kind] if ok else "Order changed; review requirements"
 	if ok:
+		placement_mode = false
+		craft_quantity = 1
 		_show_workshop(2)
 
 func _toggle_mutation() -> void:
@@ -865,11 +948,11 @@ func _process(delta: float) -> void:
 	# Directional controls work outside GUI focus; joypad left stick pans
 	# and triggers zoom. D-pad/accept retain normal GUI navigation.
 	var stick: Vector2 = Input.get_vector("circuit_left","circuit_right","circuit_up","circuit_down",0.25)
-	if stick.length_squared() > 0.0:
+	if stick.length_squared() > 0.0 and not (get_viewport().gui_get_focus_owner() is LineEdit):
 		follow = false
 		camera.position += stick*delta*520.0/camera.zoom
 	var zoom_axis: float = Input.get_action_strength("circuit_zoom_in")-Input.get_action_strength("circuit_zoom_out")
-	if absf(zoom_axis) > 0.1:
+	if absf(zoom_axis) > 0.1 and not (get_viewport().gui_get_focus_owner() is LineEdit):
 		_zoom_center(pow(1.7,zoom_axis*delta))
 	if follow:
 		var view: Vector2 = get_viewport_rect().size
@@ -965,7 +1048,21 @@ func _refresh() -> void:
 			inspect.text += "\nLink checks: %d acknowledged / %d failed" % [n.signal_ok,n.signal_failed]
 
 func _select_cell(pos: Vector2i) -> void:
+	if placement_mode and dock.visible and tabs.current_tab == 1 and workshop_mode == 1:
+		if selected >= 0 and selected < model.nodes.size():
+			var direction: Vector2i = pos-model.nodes[selected].pos
+			var index: int = Model.DIRECTIONS.find(direction)
+			if index >= 0 and not model.occupied.has(pos) and not model._reserved_position(pos):
+				socket_index = index
+				socket_preview = pos
+				placement_mode = false
+				status.text = "Socket selected · confirm Install"
+				queue_redraw()
+				return
+		status.text = "Choose an empty adjacent socket"
+		return
 	selected = model.occupied.get(pos,-1)
+	socket_index = 0
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
@@ -995,7 +1092,10 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_F: _fit_circuit()
 			KEY_H: _toggle_dock()
 			KEY_ESCAPE:
-				selected = -1
+				if placement_mode:
+					placement_mode = false
+				else:
+					selected = -1
 				_refresh_if_ready()
 
 func _draw() -> void:
@@ -1029,6 +1129,11 @@ func _draw() -> void:
 	if dock.visible and tabs.current_tab == 1 and workshop_mode == 1 and socket_preview != null:
 		var ghost: Vector2 = Vector2(socket_preview)*CELL
 		var anchor: Vector2 = Vector2(model.nodes[selected].pos)*CELL if selected >= 0 and selected < model.nodes.size() else ghost
+		if placement_mode and selected >= 0 and selected < model.nodes.size():
+			for direction in Model.DIRECTIONS:
+				var pos: Vector2i = model.nodes[selected].pos+direction
+				if not model.occupied.has(pos) and not model._reserved_position(pos):
+					draw_rect(Rect2(Vector2(pos)*CELL-Vector2.ONE*13.0,Vector2.ONE*26.0),Color("#78d8bc"),false,1.5)
 		draw_line(anchor,ghost,Color("#78d8bc"),1.5,true)
 		draw_rect(Rect2(ghost-Vector2.ONE*12.0,Vector2.ONE*24.0),Color("#78d8bc"),false,2.0)
 	for job in model.jobs:

@@ -18,6 +18,30 @@ func _mouse(point: Vector2, button: int, pressed: bool) -> void:
 	Input.parse_input_event(event)
 	await process_frame
 
+func _click(control: Control, scroll: ScrollContainer = null) -> void:
+	# Allow queued container layout and scroll animation to settle before
+	# measuring the click. Never bypass the actual input path.
+	if scroll != null:
+		scroll.ensure_control_visible(control)
+	await process_frame
+	await process_frame
+	var point: Vector2 = control.get_global_rect().get_center()
+	check(control.is_visible_in_tree() and (scroll == null or scroll.get_global_rect().has_point(point)),"Clickable control lies in visible viewport: "+str(control.name))
+	var motion = InputEventMouseMotion.new()
+	motion.position = point
+	motion.global_position = point
+	Input.parse_input_event(motion)
+	await process_frame
+	await _mouse(point,MOUSE_BUTTON_LEFT,true)
+	await _mouse(point,MOUSE_BUTTON_LEFT,false)
+	await process_frame
+
+func _capture(name: String) -> void:
+	var path: String = OS.get_environment("EVOLVIUM_UI_CAPTURE")
+	if not path.is_empty():
+		await RenderingServer.frame_post_draw
+		root.get_texture().get_image().save_png(path+"/"+name+".png")
+
 func _run() -> void:
 	root.size = Vector2i(1280,720)
 	game = load("res://main.tscn").instantiate()
@@ -52,27 +76,35 @@ func _run() -> void:
 	check(scroll.get_v_scroll_bar().max_value > scroll.get_v_scroll_bar().page,"Build page scrolls")
 	var scroll_at: Vector2 = scroll.get_global_rect().get_center()
 	await _mouse(scroll_at,MOUSE_BUTTON_WHEEL_DOWN,true)
-	await process_frame
+	await _mouse(scroll_at,MOUSE_BUTTON_WHEEL_DOWN,false)
+	await create_timer(0.25).timeout
 	check(scroll.scroll_vertical > 0,"Wheel scrolls sidebar")
 	# Complete the actual workshop journey: choose a blueprint, reserve
 	# materials, view a queued order, cancel and then craft/install.
 	scroll.scroll_vertical = 0
-	await process_frame
+	await create_timer(0.25).timeout
 	var processor: Button = game.blueprint_cards["processor"]
-	await _mouse(processor.get_global_rect().get_center(),MOUSE_BUTTON_LEFT,true)
-	await _mouse(processor.get_global_rect().get_center(),MOUSE_BUTTON_LEFT,false)
+	await _capture("catalog")
+	await _click(processor,scroll)
 	check(game.chosen_kind == "processor" and game.workshop_mode == 1,"Blueprint card opens recipe")
 	check(game.recipe_icon.texture != null and not game.craft_button.disabled,"Visual recipe available")
 	var before_copper: int = game.model.stock[0]
-	game.craft_button.pressed.emit()
+	await _capture("recipe")
+	await _click(game.craft_button,scroll)
 	check(game.model.jobs.size() == 1 and game.workshop_mode == 2,"Craft queues order and opens tracker")
 	check(game.order_cards[0].panel.visible and game.model.stock[0] == before_copper-4,"Order card and reserved inventory visible")
-	game.order_cards[0].cancel.pressed.emit()
+	await _capture("orders")
+	await _click(game.order_cards[0].cancel,scroll)
 	check(game.model.jobs.is_empty() and game.model.stock[0] == before_copper,"Specific order cancellation refunds materials")
 	game._choose_blueprint("battery")
 	check(game.craft_button.disabled and not game.craft_hint.text.is_empty(),"Missing recipe explained and disabled")
 	game._choose_blueprint("processor")
-	game.craft_button.pressed.emit()
+	game._change_quantity(1)
+	game._refresh()
+	check(game.quantity_label.text == "2 parts" and game.recipe_rows[0].text.contains("/ 8"),"Batch quantity updates recipe")
+	await _click(game.craft_button,scroll)
+	check(game.model.jobs.size() == 2,"Batch reserves two independent orders")
+	game.order_cards[1].cancel.pressed.emit()
 	for i in range(game.model.FABRICATE_TICKS):
 		game.model.step(false)
 	game._choose_blueprint("processor")
@@ -80,14 +112,29 @@ func _run() -> void:
 	game._next_socket()
 	game._refresh()
 	var target = game.socket_preview
-	game.place_button.pressed.emit()
+	game._toggle_placement()
+	var point: Vector2 = game.get_canvas_transform()*(Vector2(target)*game.CELL)
+	await _mouse(point,MOUSE_BUTTON_LEFT,true)
+	await _mouse(point,MOUSE_BUTTON_LEFT,false)
+	check(not game.placement_mode and game.socket_preview == target and game.selected == 0,"Canvas socket selection retains anchor")
+	await _click(game.place_button,scroll)
 	check(game.model.jobs.size() == 1 and game.model.jobs[0].pos == target,"Installation uses selected socket")
 	game.order_cards[0].cancel.pressed.emit()
 	game.tabs.current_tab = 4
 	game._refresh()
 	check(game.stock_parts["processor"].text.contains("1 here"),"Finished stock visual tile shows refunded part")
 	check(game.stock_materials[0].text.contains("Copper"),"Raw material tile labelled")
+	await _capture("inventory")
+	game._toggle_owned()
+	game._refresh()
+	check(game.stock_parts["processor"].visible and not game.stock_parts["battery"].visible,"Owned filter hides empty stock")
 	game.tabs.current_tab = 1
+	game._show_workshop(0)
+	game.catalog_filter.text = "battery"
+	game._filter_catalog("battery")
+	check(game.blueprint_cards["battery"].visible and not game.blueprint_cards["processor"].visible,"Catalog search filters components")
+	game.catalog_filter.text = ""
+	game._filter_catalog("")
 	game.dock_button.pressed.emit()
 	check(not game.dock.visible,"Panel collapses")
 	game.dock_button.pressed.emit()

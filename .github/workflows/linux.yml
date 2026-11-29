@@ -34,8 +34,17 @@ jobs:
       - name: Graphical input and layout tests
         run: |
           set -o pipefail
-          XDG_DATA_HOME="$RUNNER_TEMP/evolvium-ui" timeout 90s xvfb-run -a godot --audio-driver Dummy --path . --script res://tests/ui.gd 2>&1 | tee "$RUNNER_TEMP/ui.log"
+          mkdir -p "$RUNNER_TEMP/ui-captures"
+          EVOLVIUM_UI_CAPTURE="$RUNNER_TEMP/ui-captures" XDG_DATA_HOME="$RUNNER_TEMP/evolvium-ui" timeout 90s xvfb-run -a godot --audio-driver Dummy --path . --script res://tests/ui.gd 2>&1 | tee "$RUNNER_TEMP/ui.log"
           if grep -E 'SCRIPT ERROR|Parse Error|ERROR:' "$RUNNER_TEMP/ui.log"; then exit 1; fi
+      - name: Upload actual workshop captures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workshop-screenshots
+          path: ${{ runner.temp }}/ui-captures/*.png
+          if-no-files-found: warn
+          retention-days: 14
       - name: Export native Linux x86_64
         run: |
           mkdir -p build/linux

@@ -314,21 +314,24 @@ static func _delivery_duration(pos: Vector2i) -> int:
 
 # Read-only order previews are also the authoritative validation used
 # by actual reservations. No RNG, resource changes or job creation.
-func fabrication_blocker(kind: String, worker: int = 0) -> String:
+func fabrication_blocker(kind: String, worker: int = 0, quantity: int = 1) -> String:
 	if not blueprint_unlocked(kind):
 		return "Blueprint not unlocked"
-	if jobs.size() >= MAX_JOBS:
-		return "Order queue is full"
+	if quantity < 1 or quantity > MAX_JOBS:
+		return "Choose a valid quantity"
+	if jobs.size()+quantity > MAX_JOBS:
+		return "Only %d free order slots" % (MAX_JOBS-jobs.size())
 	if worker != 0 and not _live_hub(worker):
 		return "Select a functioning supply hub"
 	var cost: Array = COST[kind]
 	var source: Array = stock if worker == 0 else hub_stock[worker]
-	if worker != 0 and hub_parts_committed(worker) >= HUB_PART_CAPACITY:
-		return "Hub finished-part storage is full"
+	if worker != 0 and hub_parts_committed(worker)+quantity > HUB_PART_CAPACITY:
+		return "Not enough finished-part storage at hub"
 	for i in range(cost.size()-1):
 		var available: int = maxi(0,source[i]-(REPAIR_COPPER if worker == 0 and i == 0 else 0))
-		if available < cost[i+1]:
-			return "Need %d more %s%s" % [cost[i+1]-available,MATERIALS[i]," (repair reserve protected)" if i == 0 and worker == 0 else ""]
+		var needed: int = cost[i+1]*quantity
+		if available < needed:
+			return "Need %d more %s%s" % [needed-available,MATERIALS[i]," (repair reserve protected)" if i == 0 and worker == 0 else ""]
 	return ""
 
 func supply_blocker(kind: String, hub: int) -> String:
@@ -358,15 +361,16 @@ func queue_supply(kind: String, hub: int) -> bool:
 	_log("Supply shipment to hub #%d: %s recipe" % [hub,kind])
 	return true
 
-func queue_fabrication(kind: String, worker: int = 0) -> bool:
-	if not fabrication_blocker(kind,worker).is_empty():
+func queue_fabrication(kind: String, worker: int = 0, quantity: int = 1) -> bool:
+	if not fabrication_blocker(kind,worker,quantity).is_empty():
 		return false
 	var cost: Array = COST[kind]
 	var source: Array = stock if worker == 0 else hub_stock[worker]
 	for i in range(cost.size()-1):
-		source[i] -= cost[i+1]
-	jobs.append({"mode":"fabricate","kind":kind,"worker":worker,"source":worker,"target":-1,"pos":nodes[worker].pos,"done":0,"total":FABRICATE_TICKS})
-	_log("Queued fabrication at #%d: %s" % [worker,kind])
+		source[i] -= cost[i+1]*quantity
+	for i in range(quantity):
+		jobs.append({"mode":"fabricate","kind":kind,"worker":worker,"source":worker,"target":-1,"pos":nodes[worker].pos,"done":0,"total":FABRICATE_TICKS})
+	_log("Queued fabrication at #%d: %d x %s" % [worker,quantity,kind])
 	return true
 
 static func _install_duration(pos: Vector2i, origin: Vector2i = Vector2i.ZERO) -> int:

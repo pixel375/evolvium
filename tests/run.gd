@@ -1157,6 +1157,15 @@ func _initialize() -> void:
 	check(workshop.queue_install("processor",0,false,explicit_site) and workshop.jobs[0].pos == explicit_site,"Installation commits chosen socket")
 	check(not workshop.installation_preview("processor",0,false,explicit_site).reason.is_empty(),"Reserved socket cannot be double booked")
 	check(workshop.cancel_job(0) and workshop.inventory["processor"] == 1,"Unstarted installation returns part")
+	# Batch fabrication is atomic: exact materials, queue and hub capacity.
+	var batches = Model.new(456)
+	var batch_before: Dictionary = batches.snapshot()
+	check(not batches.queue_fabrication("processor",0,9) and batches.snapshot() == batch_before,"Oversized batch cannot partially reserve")
+	check(batches.fabrication_blocker("processor",0,3).is_empty(),"Three part preview")
+	check(batches.queue_fabrication("processor",0,3) and batches.jobs.size() == 3 and batches.stock[0] == batch_before.stock[0]-12,"Batch reserves full recipe once per part")
+	check(batches.cancel_job(1) and batches.stock[0] == batch_before.stock[0]-8,"Cancel one batch order independently")
+	var batch_short: Dictionary = batches.snapshot()
+	check(not batches.queue_fabrication("battery",0,2) and batches.snapshot() == batch_short,"Unaffordable batch is atomic")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")
