@@ -770,6 +770,67 @@ func _initialize() -> void:
 	v12.version = 12
 	check(restored.restore(v12) and restored.snapshot().version == Model.VERSION and restored.hub_auto == auto.hub_auto,"v12 preserves automation state")
 	print("Regional power benchmark: independent generator cycle=",generated_sum," battery charged=",charge_before," regulated per-link=",regulated.nodes[2].energy)
+	# A full observed outage window triggers paid frontier generation.
+	var planner = Model.new(84)
+	planner._add(Vector2i.RIGHT,0,"processor")
+	planner._add(Vector2i(2,0),1,"processor")
+	planner.damage(1)
+	planner.stock = [60,60,60,60,60,60,60]
+	planner.bits = 150
+	check(planner.set_power_region(2,true),"Enable regional power planning")
+	for i in range(Model.POWER_WINDOW-1):
+		planner.tick += 1
+		planner._power_tick(false,false)
+		planner._plan_power()
+	check(planner.power_builds == 0,"Power planning waits for observation window")
+	var planned_copy = Model.new(0)
+	check(planned_copy.restore(planner.snapshot()),"Partial planning window persists")
+	for sim in [planner,planned_copy]:
+		sim.tick += 1
+		sim._power_tick(false,false)
+	var copper_before: int = planner.stock[0]
+	var bits_before: int = planner.bits
+	planner._plan_power()
+	planned_copy._plan_power()
+	check(planner.snapshot() == planned_copy.snapshot(),"Planning deterministic after restore")
+	check(planner.power_builds == 1 and planner.nodes[3].kind == "generator" and planner.nodes[3].parent == 2,"Observed low supply builds regional generator")
+	check(planner.stock[0] == copper_before-Model.COST["generator"][1] and planner.bits == bits_before-Model.COST["generator"][0],"Regional plan pays real construction cost")
+	for i in range(Model.POWER_WINDOW):
+		planner.tick += 1
+		planner._power_tick(false,false)
+		planner._plan_power()
+	check(planner.power_builds == 1,"Existing power child prevents repeated construction")
+	var invalid_plan = planner.snapshot()
+	invalid_plan.power_regions[2].samples = Model.POWER_WINDOW
+	check(not restored.restore(invalid_plan),"Reject invalid planning window")
+	# Cyclic independent generator can now charge its downstream battery.
+	var cyclic = Model.new(82)
+	cyclic._add(Vector2i.RIGHT,0,"processor")
+	cyclic._add(Vector2i(2,0),1,"generator")
+	cyclic._add(Vector2i(3,0),2,"battery")
+	cyclic._add(Vector2i(4,0),3,"processor")
+	cyclic.damage(1)
+	var max_charge: float = 0.0
+	var backup_ticks: int = 0
+	for i in range(60):
+		cyclic.tick += 1
+		cyclic._power_tick(false,false)
+		max_charge = maxf(max_charge,cyclic.nodes[3].charge)
+		if cyclic.generator_output(cyclic.nodes[2].pos) == 0.0 and cyclic.nodes[4].energy > 0.0:
+			backup_ticks += 1
+		var ledger_cycle: Dictionary = cyclic.power
+		check(absf(ledger_cycle.generated+ledger_cycle.stored_before-ledger_cycle.used-ledger_cycle.lost-ledger_cycle.unused-ledger_cycle.stored_after)<0.00001,"Cyclic microgrid conservation")
+	check(max_charge > 0.0 and backup_ticks > 0,"Independent generator charges battery and supports some off-cycle work")
+	var choices = Model.new(19)
+	check(choices._power_plan_choice({"low":10,"high":20,"hot":0,"sum":120.0}) == "battery","Variable supply selects storage")
+	check(choices._power_plan_choice({"low":0,"high":30,"hot":10,"sum":300.0}) == "regulator","Hot abundant supply selects regulation")
+	check(choices._power_plan_choice({"low":0,"high":0,"hot":0,"sum":90.0}).is_empty(),"Stable moderate supply avoids construction")
+	var v13 = auto.snapshot()
+	v13.version = 13
+	v13.erase("power_regions")
+	v13.erase("power_builds")
+	check(restored.restore(v13) and restored.power_regions.is_empty() and restored.power_builds == 0,"v13 migrates with planning off")
+	print("Regional planning benchmark: built=",planner.power_builds," cyclic max_charge=",max_charge," backup_ticks=",backup_ticks)
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

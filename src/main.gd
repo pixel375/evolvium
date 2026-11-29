@@ -26,6 +26,7 @@ var supply_button: Button
 var return_raw_button: Button
 var return_part_button: Button
 var auto_button: Button
+var power_plan_button: Button
 var cancel_worker_button: Button
 var place_button: Button
 var replace_button: Button
@@ -139,6 +140,7 @@ func _ready() -> void:
 	return_raw_button = _button(logistics_row,"Return hub materials",func(): _return_hub(false))
 	return_part_button = _button(logistics_row,"Return selected part",func(): _return_hub(true))
 	auto_button = _button(logistics_row,"Auto stock",_toggle_hub_auto)
+	power_plan_button = _button(column,"Plan regional power",_toggle_power_plan)
 	inventory_label = Label.new()
 	column.add_child(inventory_label)
 	queue_label = Label.new()
@@ -245,6 +247,15 @@ func _cancel_worker_job() -> void:
 		if index >= 0:
 			model.cancel_job(index)
 			status.text = "Selected worker job cancelled"
+
+func _toggle_power_plan() -> void:
+	if not _at_boundary():
+		return
+	var enable: bool = not model.power_regions.has(selected)
+	if model.set_power_region(selected,enable):
+		status.text = "Regional planning enabled" if enable else "Regional planning disabled"
+	else:
+		status.text = "Select a working component; up to 32 anchors"
 
 func _toggle_hub_auto() -> void:
 	if not _at_boundary():
@@ -426,6 +437,7 @@ func _refresh() -> void:
 	hud.text += "\nSlot: %s | Blueprints: %d | MK II: %d/%d trials" % [slot_picker.get_item_text(active_slot),Model.COST.size() if model.blueprint_unlocked("processor_mk2") else Model.COST.size()-1, model.research.trial_samples, Model.RESEARCH_SAMPLES]
 	hud.text += "\nProspected %d (extractor %d) | Failover %d" % [model.prospect_total,model.extractor_total,model.reroutes]
 	hud.text += "\nAuto orders %d | Locally mined %d" % [model.auto_orders,model.local_mined]
+	hud.text += "\nPower plans %d | Modules built %d" % [model.power_regions.size(),model.power_builds]
 	if discovery_panel.visible:
 		_refresh_catalog()
 	if history_panel.visible:
@@ -472,6 +484,8 @@ func _refresh() -> void:
 	cancel_worker_button.disabled = model.first_worker_job(selected) < 0
 	auto_button.text = "Stop auto stock" if model.hub_auto.has(selected) else "Auto stock selected"
 	auto_button.disabled = not model.hub_stock.has(selected) or (not model.hub_auto.has(selected) and (not model._live_hub(selected) or not model.blueprint_unlocked(chosen)))
+	power_plan_button.text = "Stop regional power plan" if model.power_regions.has(selected) else "Plan regional power"
+	power_plan_button.disabled = selected < 0 or selected >= model.nodes.size() or model.nodes[selected].retired
 	recycle_button.disabled = not model.can_dismantle(selected)
 	inspect.text = "Select a component to inspect"
 	if selected >= 0 and selected < model.nodes.size():
@@ -486,6 +500,9 @@ func _refresh() -> void:
 			inspect.text += "\nHub %d/%d committed | %s" % [model.hub_committed(n.id),Model.HUB_CAPACITY," ".join(local)]
 			inspect.text += "\nParts %d/%d committed | %s: %d" % [model.hub_parts_committed(n.id),Model.HUB_PART_CAPACITY,chosen,model.hub_parts[n.id].get(chosen,0)]
 			inspect.text += "\nAuto stock: %s" % model.hub_auto.get(n.id,"off")
+		if model.power_regions.has(n.id):
+			var sample: Dictionary = model.power_regions[n.id]
+			inspect.text += "\nPower plan %d/%d | %s" % [sample.samples,Model.POWER_WINDOW,sample.decision]
 		if n.kind == "generator":
 			inspect.text += "\nAmbient generation: %.1f / %.1f per tick" % [model.generator_output(n.pos) if n.health > 0.0 else 0.0,Model.GENERATOR_POWER]
 		elif n.kind in ["battery","capacitor"]:

@@ -1,7 +1,13 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 13
+const VERSION = 14
+const POWER_WINDOW = 30
+const MAX_POWER_REGIONS = 32
+const POWER_PLAN_BUFFER = 4
+const POWER_DESIGNS = ["generator","battery","regulator"]
+const POWER_OBSERVATION = {"samples":0,"low":0,"high":0,"hot":0,"sum":0.0,"decision":"observing"}
+const BATTERY_SURPLUS = 4.5
 const GENERATOR_POWER = 6.0
 const GENERATOR_PERIOD = 30
 const GENERATOR_ON = 20
@@ -79,6 +85,8 @@ var returned_parts: int = 0
 var hub_auto: Dictionary = {}
 var auto_orders: int = 0
 var local_mined: int = 0
+var power_regions: Dictionary = {}
+var power_builds: int = 0
 var delivered_total: int = 0
 var jobs: Array = []
 var outbreak: Dictionary = OUTBREAK_START.duplicate()
@@ -738,8 +746,8 @@ static func storage_capacity(kind: String) -> float:
 # Both conversion directions account for losses in the same energy ledger.
 func _battery_exchange(n: Dictionary, remaining: float) -> Array:
 	var loss: float = 0.0
-	if remaining > 6.0:
-		var input: float = minf(BATTERY_CHARGE_RATE,minf(remaining-6.0,maxf(0.0,BATTERY_CAPACITY-n.charge)/BATTERY_EFFICIENCY))
+	if remaining > BATTERY_SURPLUS:
+		var input: float = minf(BATTERY_CHARGE_RATE,minf(remaining-BATTERY_SURPLUS,maxf(0.0,BATTERY_CAPACITY-n.charge)/BATTERY_EFFICIENCY))
 		n.charge += input*BATTERY_EFFICIENCY
 		remaining -= input
 		loss = input*(1.0-BATTERY_EFFICIENCY)
@@ -966,6 +974,83 @@ func try_reroute(id: int) -> bool:
 	_log("Rerouted #%d to #%d" % [id,best])
 	return true
 
+# Explicitly designate local frontier anchors. Observe completed ticks;
+# building a child extends that frontier, never rewires existing loads.
+func set_power_region(id: int, enabled: bool) -> bool:
+	if not enabled:
+		power_regions.erase(id)
+		return true
+	if id < 0 or id >= nodes.size() or nodes[id].retired or nodes[id].health <= 0.0:
+		return false
+	if power_regions.has(id):
+		return true
+	if power_regions.size() >= MAX_POWER_REGIONS:
+		return false
+	power_regions[id] = POWER_OBSERVATION.duplicate()
+	return true
+
+func _has_power_child(id: int) -> bool:
+	for direction in DIRECTIONS:
+		var child: int = occupied.get(nodes[id].pos+direction,-1)
+		if child >= 0 and nodes[child].parent == id and nodes[child].kind in POWER_DESIGNS:
+			return true
+	for job in jobs:
+		if job.mode == "place" and job.worker == id and job.kind in POWER_DESIGNS:
+			return true
+	return false
+
+func _power_plan_choice(sample: Dictionary) -> String:
+	if sample.low >= 10 and sample.high >= 8:
+		return "battery"
+	if sample.low >= 10 and sample.sum/float(POWER_WINDOW) < 2.0:
+		return "generator"
+	if sample.hot >= 8 and sample.sum/float(POWER_WINDOW) >= 8.0:
+		return "regulator"
+	return ""
+
+func _plan_power() -> void:
+	if power_regions.is_empty():
+		return
+	var ids: Array = power_regions.keys()
+	ids.sort()
+	var built: bool = false
+	for id in ids:
+		var n: Dictionary = nodes[id]
+		if n.retired or n.health <= 0.0 or n.isolated or n.infection > 0:
+			continue
+		var sample: Dictionary = power_regions[id]
+		sample.samples += 1
+		sample.sum += n.energy
+		if n.energy < 1.0:
+			sample.low += 1
+		if n.energy >= 4.5:
+			sample.high += 1
+		if n.heat >= 40.0:
+			sample.hot += 1
+		if sample.samples < POWER_WINDOW:
+			continue
+		var kind: String = _power_plan_choice(sample)
+		var result: String = "stable / no candidate"
+		if not kind.is_empty():
+			result = kind+" needed"
+			var pos = free_neighbor(id)
+			if _has_power_child(id):
+				result = "existing power child"
+			elif pos == null:
+				result = "no free site"
+			elif built or not _can_build(kind) or stock[0] < COST[kind][1]+REPAIR_COPPER+POWER_PLAN_BUFFER:
+				result = kind+" deferred (budget)"
+			else:
+				# Same paid raw-resource growth pathway as autonomous growth.
+				_pay(kind)
+				_add(pos,id,kind)
+				power_builds += 1
+				built = true
+				result = "built "+kind
+				_log("Regional plan at #%d: %s" % [id,kind])
+		power_regions[id] = POWER_OBSERVATION.duplicate()
+		power_regions[id].decision = result
+
 func _sample_history() -> void:
 	history.append({"tick":tick,"components":occupied.size(),"bits":bits,"work":work_total,"infected":infected_count(),"prospected":prospect_total,"reroutes":reroutes})
 	if history.size() > HISTORY_CAP:
@@ -999,6 +1084,8 @@ func step(allow_growth: bool = true, defense: bool = true) -> void:
 func _finish_step(allow_growth: bool) -> void:
 	_finish_construction()
 	_outbreak_finish()
+	if allow_growth:
+		_plan_power()
 	if allow_growth and tick % AUTO_INTERVAL == 0:
 		_auto_logistics()
 	if allow_growth and tick % 12 == 0:
@@ -1082,6 +1169,7 @@ func dismantle(id: int) -> bool:
 	hub_stock.erase(id)
 	hub_parts.erase(id)
 	hub_auto.erase(id)
+	power_regions.erase(id)
 	occupied.erase(n.pos)
 	spatial.erase(n.pos)
 	radius = 0.0
@@ -1101,7 +1189,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -1118,7 +1206,8 @@ func restore(data: Dictionary) -> bool:
 	var old_parts: bool = old_hubs or data.get("version") == 10
 	var old_auto: bool = old_parts or data.get("version") == 11
 	var old_power: bool = old_auto or data.get("version") == 12
-	if (not old_power and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_planning: bool = old_power or data.get("version") == 13
+	if (not old_planning and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -1439,6 +1528,24 @@ func restore(data: Dictionary) -> bool:
 		if not data.get("extracted") is int or data.extracted < 0 or data.extracted > next_prospect:
 			return false
 		next_extractor = data.extracted
+	var next_regions: Dictionary = {}
+	var next_power_builds: int = 0
+	if not old_planning:
+		if not data.get("power_regions") is Dictionary or data.power_regions.size() > MAX_POWER_REGIONS or not data.get("power_builds") is int or data.power_builds < 0:
+			return false
+		next_power_builds = data.power_builds
+		for id in data.power_regions:
+			if not id is int or id < 0 or id >= incoming.size() or incoming[id].retired:
+				return false
+			var sample = data.power_regions[id]
+			if not sample is Dictionary or not sample.get("samples") is int or sample.samples < 0 or sample.samples >= POWER_WINDOW:
+				return false
+			for field in ["low","high","hot"]:
+				if not sample.get(field) is int or sample[field] < 0 or sample[field] > sample.samples:
+					return false
+			if sample.low+sample.high > sample.samples or not sample.get("sum") is float or not is_finite(sample.sum) or sample.sum < 0.0 or not sample.get("decision") is String:
+				return false
+			next_regions[id] = sample.duplicate()
 	seed_value = data.seed
 	rng.seed = seed_value
 	rng.state = data.rng
@@ -1460,6 +1567,8 @@ func restore(data: Dictionary) -> bool:
 	hub_auto = next_auto
 	auto_orders = next_orders
 	local_mined = next_local_mined
+	power_regions = next_regions
+	power_builds = next_power_builds
 	returned_total = next_returned
 	returned_parts = next_returned_parts
 	delivered_total = next_delivered
