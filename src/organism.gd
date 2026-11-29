@@ -53,6 +53,10 @@ const Spatial = preload("res://src/spatial_index.gd")
 const EXTRACTOR_ENERGY = 0.8
 const SURVEY_ENERGY = 1.5
 const SURVEY_RADIUS = 6
+const LONG_SCARCITY = 1200
+const LONG_SURVEY_RADIUS = 10
+const LONG_SURVEY_ENERGY = 2.5
+const LONG_SURVEY_CANDIDATES = 4
 const EXTRACTOR_RANGE = [Vector2i(2,0),Vector2i(-2,0),Vector2i(0,2),Vector2i(0,-2),Vector2i(1,1),Vector2i(1,-1),Vector2i(-1,1),Vector2i(-1,-1)]
 const PROSPECT_ENERGY = 0.45
 const REROUTE_BITS = 6
@@ -145,7 +149,8 @@ var growth_outgoing = PackedFloat64Array()
 var signal_pending: Array[Vector2i] = []
 var signals_ok: int = 0
 var signals_failed: int = 0
-var emergency_survey_id: int = -1
+var emergency_candidates: Dictionary = {}
+var emergency_survey_done: bool = false
 # Transient cooperative tick state; never serialized mid-tick.
 var step_pending: bool = false
 var step_growth: bool = true
@@ -614,8 +619,8 @@ func _prospect(n: Dictionary, extended: bool = false) -> bool:
 
 # An extractor may survey beyond its normal reach when local copper
 # runs out. All recovered material comes from a finite seeded deposit.
-func _survey_copper(n: Dictionary, specialized: bool = true) -> bool:
-	for distance in range(3,SURVEY_RADIUS+1):
+func _survey_copper(n: Dictionary, specialized: bool = true, radius_limit: int = SURVEY_RADIUS) -> bool:
+	for distance in range(3,mini(radius_limit,LONG_SURVEY_RADIUS)+1):
 		for dx in range(-distance,distance+1):
 			var dy: int = distance-absi(dx)
 			for sign_y in [-1,1] if dy > 0 else [1]:
@@ -1029,7 +1034,8 @@ func _service(n: Dictionary, remaining: float) -> float:
 func _power_begin(adaptive: bool, allow_research: bool, allow_prospect: bool) -> void:
 	peer_pending.clear()
 	signal_pending.clear()
-	emergency_survey_id = _emergency_candidate() if allow_prospect else -1
+	emergency_candidates = _emergency_candidates() if allow_prospect else {}
+	emergency_survey_done = false
 	power_adaptive = adaptive
 	power_research = allow_research
 	power_prospect = allow_prospect
@@ -1188,10 +1194,15 @@ func _power_advance(limit: int) -> bool:
 			elif extended and stock[0] <= REPAIR_COPPER and remaining >= SURVEY_ENERGY and tick % 15 == 0 and _survey_copper(n):
 				remaining -= SURVEY_ENERGY
 				used += SURVEY_ENERGY
-		if id == emergency_survey_id and not n.isolated and n.infection == 0 and stock[0] <= COPPER_PRESSURE and remaining >= SURVEY_ENERGY and _survey_copper(n,n.kind == "extractor"):
-			remaining -= SURVEY_ENERGY
-			used += SURVEY_ENERGY
-			emergency_surveys += 1
+		if not emergency_survey_done and emergency_candidates.has(id) and not n.isolated and n.infection == 0 and stock[0] <= COPPER_PRESSURE:
+			var wide: bool = copper_drought >= LONG_SCARCITY
+			var survey_cost: float = LONG_SURVEY_ENERGY if wide else SURVEY_ENERGY
+			var link_reserve: float = float(child_counts[id])*GROWTH_MIN_LINK/LINK_EFFICIENCY if wide else 0.0
+			if remaining >= survey_cost+link_reserve and _survey_copper(n,n.kind == "extractor",LONG_SURVEY_RADIUS if wide else SURVEY_RADIUS):
+				remaining -= survey_cost
+				used += survey_cost
+				emergency_surveys += 1
+				emergency_survey_done = true
 		var service_cost: float = _service(n,remaining)
 		remaining -= service_cost
 		used += service_cost
@@ -1398,16 +1409,21 @@ func step(allow_growth: bool = true, defense: bool = true) -> void:
 
 # A long shortage triggers a single rotating frontier survey, not an
 # unbounded scan of the map. The actual extraction must pay power later.
-func _emergency_candidate() -> int:
+func _emergency_candidates() -> Dictionary:
+	var result: Dictionary = {}
 	if copper_drought < SCARCITY_WAIT or stock[0] > COPPER_PRESSURE or tick % EMERGENCY_SURVEY_INTERVAL != 0:
-		return -1
-	var start: int = posmod(int(tick/EMERGENCY_SURVEY_INTERVAL),nodes.size())
-	for offset in range(mini(32,nodes.size())):
+		return result
+	var wide: bool = copper_drought >= LONG_SCARCITY
+	var required: float = LONG_SURVEY_ENERGY if wide else SURVEY_ENERGY
+	var start: int = posmod(int(tick/EMERGENCY_SURVEY_INTERVAL)*(17 if wide else 1),nodes.size())
+	for offset in range(mini(64 if wide else 32,nodes.size())):
 		var id: int = (start+offset)%nodes.size()
 		var n: Dictionary = nodes[id]
-		if not n.retired and n.health > 0.0 and n.energy >= SURVEY_ENERGY+0.15 and not n.isolated and n.infection == 0 and free_neighbor(id) != null:
-			return id
-	return -1
+		if not n.retired and n.health > 0.0 and n.energy >= required+0.15 and not n.isolated and n.infection == 0 and free_neighbor(id) != null:
+			result[id] = true
+			if result.size() >= (LONG_SURVEY_CANDIDATES if wide else 1):
+				break
+	return result
 
 # Recover existing material from old, unpowered, clean leaves only.
 # No live load, stored energy, warehouse or active plan is sacrificed.
@@ -2100,7 +2116,8 @@ func restore(data: Dictionary) -> bool:
 	signal_pending.clear()
 	signals_ok = next_signals_ok
 	signals_failed = next_signals_failed
-	emergency_survey_id = -1
+	emergency_candidates.clear()
+	emergency_survey_done = false
 	returned_total = next_returned
 	returned_parts = next_returned_parts
 	delivered_total = next_delivered

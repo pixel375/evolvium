@@ -6,6 +6,7 @@ const CELL = 38.0
 const Choice = preload("res://src/inline_choice.gd")
 const DOCK_WIDTH = 340.0
 const Items = preload("res://src/item_visuals.gd")
+const HistoryGraph = preload("res://src/history_graph.gd")
 const Spatial = preload("res://src/spatial_index.gd")
 const OVERVIEW_ZOOM = 0.12
 var model = Model.new()
@@ -132,6 +133,11 @@ var selection_health_text: Label
 var selection_energy_text: Label
 var selected_card: VBoxContainer
 var selection_build_button: Button
+var history_graph: HistoryGraph
+var history_summary: Label
+var controller_cursor: bool = false
+var controller_marker: Label
+var ui_root: Control
 
 func _ready() -> void:
 	_install_input_actions()
@@ -146,6 +152,7 @@ func _ready() -> void:
 	var layer = CanvasLayer.new()
 	add_child(layer)
 	var root = Control.new()
+	ui_root = root
 	layer.add_child(root)
 	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -231,7 +238,7 @@ func _ready() -> void:
 	damage_button = _button(overview,"Disable component",_damage_selected)
 	recycle_button = _button(overview,"Dismantle leaf",_dismantle)
 	power_plan_button = _button(overview,"Plan regional power",_toggle_power_plan)
-	_label(overview).text = "Click a chip to inspect. Wheel zooms circuit; right/middle drag or WASD pans. Controller: left stick pan, triggers zoom, D-pad and A navigate controls. Tab cycles focus."
+	_label(overview).text = "Mouse: click to inspect, wheel to zoom, right drag to pan. Controller: sticks/ triggers, Y selects at reticle, LB/RB switch tabs, D-pad/A operate menus."
 	_make_workshop(_fixed_page("Build"))
 	var lab = _page("Lab")
 	_section(lab,"SAVED ORGANISMS")
@@ -253,6 +260,11 @@ func _ready() -> void:
 	sharing_button = _button(lab,"Peer learning off",_toggle_sharing)
 	_label(lab).text = "Clone Main before destructive experiments. Select a chip in the circuit first."
 	var data = _page("Data")
+	_section(data,"RECENT GROWTH")
+	var history_card: VBoxContainer = _card(data)
+	history_summary = _label(history_card)
+	history_graph = HistoryGraph.new()
+	history_card.add_child(history_graph)
 	_section(data,"DIAGNOSTICS")
 	details = _label(data)
 	_section(data,"BLUEPRINT CATALOG")
@@ -260,6 +272,13 @@ func _ready() -> void:
 	_section(data,"HISTORY")
 	history_label = _label(data)
 	_make_stock(_fixed_page("Stock"))
+	controller_marker = Label.new()
+	controller_marker.text = "+"
+	controller_marker.add_theme_font_size_override("font_size",26)
+	controller_marker.add_theme_color_override("font_color",Color("#f3c96e"))
+	controller_marker.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(controller_marker)
+	controller_marker.hide()
 	tabs.tab_changed.connect(func(index):
 		if index != 1:
 			placement_mode = false
@@ -854,6 +873,14 @@ func _refresh_catalog() -> void:
 	discovery_label.text = "\n".join(lines)
 
 func _refresh_history() -> void:
+	history_graph.update_samples(model.history,"components")
+	if model.history.size() >= 2:
+		var first: Dictionary = model.history[maxi(0,model.history.size()-120)]
+		var last: Dictionary = model.history.back()
+		var dt: int = last.tick-first.tick
+		history_summary.text = "%d components · %+d over %d ticks\n%.1f work/tick · %+d Bits" % [last.components,last.components-first.components,dt,float(last.work-first.work)/float(maxi(1,dt)),last.bits-first.bits]
+	else:
+		history_summary.text = "Collecting growth history…"
 	var lines: PackedStringArray = ["ORGANISM HISTORY  |  Seed %d" % model.seed_value,"Tick      Nodes      Bits      Work      Infected"]
 	for i in range(maxi(0,model.history.size()-12),model.history.size()):
 		var s: Dictionary = model.history[i]
@@ -1108,6 +1135,9 @@ func _process(delta: float) -> void:
 		var target: float = clampf(minf(view.x-dock_width,view.y-94.0)*0.44/(maxf(3.0,model.radius+1.0)*CELL),0.015,2.2)
 		camera.zoom = camera.zoom.lerp(Vector2.ONE*target,minf(delta*2.0,1.0))
 		camera.position = camera.position.lerp(Vector2(dock_width/2.0,9.0)/camera.zoom,minf(delta*4.0,1.0))
+	controller_marker.visible = controller_cursor
+	if controller_cursor:
+		controller_marker.position = _controller_point()-controller_marker.size*0.5
 	autosave += delta
 	ui_elapsed += delta
 	render_elapsed += delta
@@ -1203,6 +1233,42 @@ func _refresh() -> void:
 			inspect.text += "\nTasks: %d diagnostic / %d signal pending | %s" % [n.tasks[0],n.tasks[1],Model.ACTION_NAMES[n.action]]
 			inspect.text += "\nCompleted: %d diagnostic / %d signal" % [n.completed[0],n.completed[1]]
 			inspect.text += "\nLink checks: %d acknowledged / %d failed" % [n.signal_ok,n.signal_failed]
+
+func _controller_point() -> Vector2:
+	var view: Vector2 = get_viewport_rect().size
+	return Vector2((view.x-(DOCK_WIDTH if dock.visible else 0.0))*0.5,view.y*0.5+9.0)
+
+func _controller_select() -> void:
+	var pos: Vector2i = Vector2i(((get_canvas_transform().affine_inverse()*_controller_point())/CELL).round())
+	_run_action(_select_cell.bind(pos))
+
+func _controller_tab(delta: int) -> void:
+	dock.show()
+	dock_button.text = "Hide panel"
+	tabs.current_tab = posmod(tabs.current_tab+delta,tabs.get_tab_count())
+	tabs.grab_focus()
+
+func _input(event: InputEvent) -> void:
+	if not is_instance_valid(controller_marker):
+		return
+	if event is InputEventJoypadMotion and absf(event.axis_value) > 0.3:
+		controller_cursor = true
+	elif event is InputEventMouseMotion:
+		controller_cursor = false
+	elif event is InputEventJoypadButton and event.pressed:
+		controller_cursor = true
+		match event.button_index:
+			JOY_BUTTON_LEFT_SHOULDER:
+				_controller_tab(-1)
+			JOY_BUTTON_RIGHT_SHOULDER:
+				_controller_tab(1)
+			JOY_BUTTON_Y:
+				_controller_select()
+			JOY_BUTTON_START:
+				_toggle_pause()
+			_:
+				return
+		get_viewport().set_input_as_handled()
 
 func _select_cell(pos: Vector2i) -> void:
 	if placement_mode and dock.visible and tabs.current_tab == 1 and workshop_mode == 3:

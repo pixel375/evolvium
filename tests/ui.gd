@@ -170,5 +170,38 @@ func _run() -> void:
 	await process_frame
 	check(game.dock.get_global_rect().end.y <= game.get_viewport_rect().size.y+1.0,"16:10 dock fits logical viewport")
 	check(game.workshop_nav[2].get_global_rect().end.x <= game.dock.get_global_rect().end.x,"Fixed workshop navigation fits dock")
+	# Exercise dedicated controller shortcuts via real input events.
+	var prior_tab: int = game.tabs.current_tab
+	var shoulder = InputEventJoypadButton.new()
+	shoulder.button_index = JOY_BUTTON_RIGHT_SHOULDER
+	shoulder.pressed = true
+	Input.parse_input_event(shoulder)
+	await process_frame
+	check(game.tabs.current_tab == (prior_tab+1)%game.tabs.get_tab_count(),"Controller shoulder navigates tabs")
+	shoulder.pressed = false
+	Input.parse_input_event(shoulder)
+	await process_frame
+	game.follow = false
+	game.camera.zoom = Vector2.ONE
+	game.camera.position = Vector2(game.DOCK_WIDTH*0.5, -9.0)
+	game.camera.force_update_scroll()
+	await process_frame
+	var reticle_world: Vector2 = game.get_canvas_transform().affine_inverse()*game._controller_point()
+	var reticle_cell: Vector2i = Vector2i((reticle_world/game.CELL).round())
+	var select_event = InputEventJoypadButton.new()
+	select_event.button_index = JOY_BUTTON_Y
+	select_event.pressed = true
+	Input.parse_input_event(select_event)
+	await process_frame
+	check(game.selected == game.model.occupied.get(reticle_cell,-1),"Controller reticle selects visible circuit cell")
+	select_event.pressed = false
+	Input.parse_input_event(select_event)
+	for i in range(100):
+		game.model.step(false)
+	game.tabs.current_tab = 3
+	game._refresh()
+	await process_frame
+	check(game.history_graph.samples.size() >= 2 and game.history_summary.text.contains("work/tick"),"History graph uses actual saved observations")
+	await _capture("growth-history")
 	print("Graphical input tests: ",failures," failures")
 	quit(0 if failures == 0 else 1)

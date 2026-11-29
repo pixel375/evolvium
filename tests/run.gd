@@ -1166,6 +1166,28 @@ func _initialize() -> void:
 	check(batches.cancel_job(1) and batches.stock[0] == batch_before.stock[0]-8,"Cancel one batch order independently")
 	var batch_short: Dictionary = batches.snapshot()
 	check(not batches.queue_fabrication("battery",0,2) and batches.snapshot() == batch_short,"Unaffordable batch is atomic")
+	# Wider long-scarcity survey remains finite and charges actual energy.
+	var long_survey = Model.new(331)
+	long_survey.tick = 1200
+	long_survey.copper_drought = Model.LONG_SCARCITY
+	long_survey.stock[0] = 0
+	long_survey.nodes[0].energy = 18.0
+	for distance in range(0,Model.LONG_SURVEY_RADIUS+1):
+		for dx in range(-distance,distance+1):
+			var dy: int = distance-absi(dx)
+			for sign_y in [-1,1] if dy > 0 else [1]:
+				long_survey.deposits[Vector2i(dx,dy*sign_y)] = [0,0]
+	var outer: Vector2i = Vector2i(8,0)
+	long_survey.deposits[outer] = [0,1]
+	check(not long_survey._survey_copper(long_survey.nodes[0]),"Ordinary survey cannot reach distant vein")
+	check(long_survey._emergency_candidates().has(0),"Sustained shortage selects powered frontier")
+	long_survey._power_tick(false,false,true)
+	check(long_survey.emergency_surveys == 1 and long_survey.deposits[outer][1] == 0 and long_survey.stock[0] == 1,"Paid extended survey reaches finite distant copper")
+	var long_ledger: Dictionary = long_survey.power
+	check(absf(long_ledger.generated+long_ledger.stored_before-long_ledger.used-long_ledger.lost-long_ledger.unused-long_ledger.stored_after)<0.00001,"Extended survey conserves energy")
+	long_survey.tick += 30
+	long_survey._power_tick(false,false,true)
+	check(long_survey.emergency_surveys == 1,"Depleted distant vein cannot be collected twice")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")
