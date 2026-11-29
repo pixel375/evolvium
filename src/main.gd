@@ -42,6 +42,7 @@ var performance_picker: OptionButton
 var infection_picker: OptionButton
 var mutation_button: Button
 var care_button: Button
+var sharing_button: Button
 var slot_picker: OptionButton
 var active_slot: int = 0
 var allow_autosave: bool = true
@@ -117,6 +118,7 @@ func _ready() -> void:
 	column.add_child(immune_row)
 	mutation_button = _button(immune_row,"Variation off",_toggle_mutation)
 	care_button = _button(immune_row,"Adaptive care off",_toggle_care)
+	sharing_button = _button(immune_row,"Peer learning off",_toggle_sharing)
 	var controls = HBoxContainer.new()
 	column.add_child(controls)
 	performance_picker = OptionButton.new()
@@ -300,6 +302,11 @@ func _toggle_mutation() -> void:
 		model.mutation_enabled = not model.mutation_enabled
 		status.text = "Fictional variation enabled" if model.mutation_enabled else "New variation disabled; existing variants remain"
 
+func _toggle_sharing() -> void:
+	if _at_boundary():
+		model.sharing_enabled = not model.sharing_enabled
+		status.text = "Peer learning enabled" if model.sharing_enabled else "New peer learning disabled; prior experience retained"
+
 func _toggle_care() -> void:
 	if _at_boundary():
 		model.adaptive_care = not model.adaptive_care
@@ -462,6 +469,8 @@ func _refresh() -> void:
 	hud.text += "\nVariations %d | Extra treatment units %d" % [model.mutation_total,model.intensive_total]
 	mutation_button.text = "Variation on" if model.mutation_enabled else "Variation off"
 	care_button.text = "Adaptive care on" if model.adaptive_care else "Adaptive care off"
+	sharing_button.text = "Peer learning on" if model.sharing_enabled else "Peer learning off"
+	hud.text += "\nPeer lessons %d/%d delivered" % [model.peer_learned,model.peer_sent]
 	for i in range(blueprint_picker.item_count):
 		var kind: String = blueprint_picker.get_item_metadata(i)
 		blueprint_picker.set_item_disabled(i,not model.blueprint_unlocked(kind))
@@ -537,6 +546,11 @@ func _refresh() -> void:
 		if not vein.is_empty():
 			inspect.text += "\nDeposit: %s (%d remaining)" % [Model.MATERIALS[vein[0]],vein[1]]
 		if Model.is_processor(n.kind):
+			var lessons: int = 0
+			for slot in range(6):
+				if (n.peer_mask & (1 << slot)) != 0:
+					lessons += 1
+			inspect.text += "\nPeer priors: %d/6 | Local trials: %d" % [lessons,model._stock_count(n.trials)]
 			inspect.text += "\nTasks: %d diagnostic / %d signal pending | %s" % [n.tasks[0],n.tasks[1],Model.ACTION_NAMES[n.action]]
 			inspect.text += "\nCompleted: %d diagnostic / %d signal" % [n.completed[0],n.completed[1]]
 

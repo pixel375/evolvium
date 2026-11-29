@@ -1,7 +1,12 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 15
+const VERSION = 16
+const SHARE_INTERVAL = 15
+const SHARE_ENERGY = 0.2
+const SHARE_MIN_TRIALS = 8
+const SHARE_MAX_PACKETS = 64
+const SHARE_WEIGHT = 0.25
 # Fictional variation changes only abstract recovery workload.
 const PHENOTYPE_NAMES = ["Standard","Light","Heavy"]
 const PHENOTYPE_WORK = [8,6,10]
@@ -95,6 +100,11 @@ var mutation_enabled: bool = false
 var adaptive_care: bool = false
 var mutation_total: int = 0
 var intensive_total: int = 0
+var sharing_enabled: bool = false
+var peer_sent: int = 0
+var peer_learned: int = 0
+# Transient packets delivered only at a completed power boundary.
+var peer_pending: Dictionary = {}
 var delivered_total: int = 0
 var jobs: Array = []
 var outbreak: Dictionary = OUTBREAK_START.duplicate()
@@ -128,7 +138,7 @@ func _add(pos: Vector2i, parent: int, kind: String) -> void:
 		"heat": 20.0, "energy": 0.0, "born": tick, "work": 0, "charge": 0.0,
 		"tasks": [0, 0], "completed": [0, 0], "policy": [0.0,0.0,0.0,0.0,0.0,0.0],
 		"trials": [0,0,0,0,0,0], "action": 1, "retired": false,
-		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0,0], "security_active": false, "phenotype":0, "care_ticks":0, "care_memory":[0.0,0.0,0.0]})
+		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0,0], "security_active": false, "phenotype":0, "care_ticks":0, "care_memory":[0.0,0.0,0.0], "peer_mask":0})
 	# Inherit estimates, never the parent’s observation counts or completed work.
 	if parent >= 0 and is_processor(kind) and is_processor(nodes[parent].kind):
 		for i in range(6):
@@ -444,6 +454,7 @@ func _complete_construction(job: Dictionary) -> void:
 		_clear_infection(n,false)
 		n.immunity = [0,0,0]
 		n.care_memory = [0.0,0.0,0.0]
+		n.peer_mask = 0
 		n.security_active = false
 		n.kind = job.kind
 		n.health = 100.0
@@ -589,6 +600,51 @@ func _learn(n: Dictionary, context: int, action: int, completed: int, cost: floa
 	var index: int = context + action
 	n.trials[index] += 1
 	n.policy[index] = lerpf(n.policy[index], reward, 0.15)
+
+# Teaching is restricted to clean, healthy, directly linked compatible
+# processors. Recipient observation counts are never copied.
+func _can_teach(n: Dictionary) -> bool:
+	return n.kind in ["processor","processor_mk2"] and not n.retired and n.health > 0.0 and n.infection == 0 and not n.isolated
+
+func _share_experience(n: Dictionary, remaining: float) -> float:
+	if not sharing_enabled or remaining < SHARE_ENERGY or (tick+n.id)%SHARE_INTERVAL != 0 or peer_pending.size() >= SHARE_MAX_PACKETS or not _can_teach(n):
+		return 0.0
+	var best_id: int = -1
+	var best_slot: int = -1
+	var best_trials: int = SHARE_MIN_TRIALS-1
+	for direction in DIRECTIONS:
+		var id: int = occupied.get(n.pos+direction,-1)
+		if id < 0 or peer_pending.has(id):
+			continue
+		var learner: Dictionary = nodes[id]
+		if learner.kind != n.kind or not _can_teach(learner) or (learner.parent != n.id and n.parent != id):
+			continue
+		for slot in range(6):
+			if learner.trials[slot] >= 3 or (learner.peer_mask & (1 << slot)) != 0:
+				continue
+			if n.trials[slot] > best_trials:
+				best_id = id
+				best_slot = slot
+				best_trials = n.trials[slot]
+	if best_id < 0:
+		return 0.0
+	peer_pending[best_id] = {"sender":n.id,"slot":best_slot,"value":n.policy[best_slot]}
+	peer_sent += 1
+	return SHARE_ENERGY
+
+func _deliver_experience() -> void:
+	for id in peer_pending:
+		var packet: Dictionary = peer_pending[id]
+		var learner: Dictionary = nodes[id]
+		var mentor: Dictionary = nodes[packet.sender]
+		var slot: int = packet.slot
+		if not _can_teach(learner) or not _can_teach(mentor) or learner.energy < 0.1 or learner.trials[slot] >= 3 or (learner.peer_mask & (1 << slot)) != 0:
+			continue
+		# A discounted prior, not a new observation or completed work.
+		learner.policy[slot] = lerpf(learner.policy[slot],packet.value,SHARE_WEIGHT)
+		learner.peer_mask = learner.peer_mask | (1 << slot)
+		peer_learned += 1
+	peer_pending.clear()
 
 func _queue_tasks(n: Dictionary, live_children: int) -> void:
 	# Periodic diagnostics and local signal checking are distinct, bounded jobs.
@@ -792,6 +848,7 @@ func _battery_exchange(n: Dictionary, remaining: float) -> Array:
 	return [remaining,loss]
 
 func _power_begin(adaptive: bool, allow_research: bool, allow_prospect: bool) -> void:
+	peer_pending.clear()
 	power_adaptive = adaptive
 	power_research = allow_research
 	power_prospect = allow_prospect
@@ -940,6 +997,10 @@ func _power_advance(limit: int) -> bool:
 		var build_cost: float = 0.0 if n.isolated else _construction_energy(id,remaining)
 		remaining -= build_cost
 		used += build_cost
+		if sharing_enabled and processing:
+			var share_cost: float = _share_experience(n,remaining)
+			remaining -= share_cost
+			used += share_cost
 		var link_loss: float = 0.0
 		if child_counts[id] > 0:
 			var sent: float = remaining
@@ -971,6 +1032,8 @@ func _power_advance(limit: int) -> bool:
 		power.stored_after += n.charge
 	power_cursor = stop
 	if power_cursor >= nodes.size():
+		if not peer_pending.is_empty():
+			_deliver_experience()
 		power_phase = 0
 		power_cursor = 0
 		return true
@@ -1232,7 +1295,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -1251,7 +1314,8 @@ func restore(data: Dictionary) -> bool:
 	var old_power: bool = old_auto or data.get("version") == 12
 	var old_planning: bool = old_power or data.get("version") == 13
 	var old_evolution: bool = old_planning or data.get("version") == 14
-	if (not old_evolution and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_sharing: bool = old_evolution or data.get("version") == 15
+	if (not old_sharing and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -1358,6 +1422,10 @@ func restore(data: Dictionary) -> bool:
 			n.phenotype = 0
 			n.care_ticks = n.treatment
 			n.care_memory = [0.0,0.0,0.0]
+		if old_sharing:
+			n.peer_mask = 0
+		if not n.get("peer_mask") is int or n.peer_mask < 0 or n.peer_mask > 63:
+			return false
 		if not n.get("phenotype") is int or n.phenotype < 0 or n.phenotype >= PHENOTYPE_NAMES.size():
 			return false
 		if n.treatment >= treatment_target(n.phenotype) or not n.get("care_ticks") is int or n.care_ticks < 0 or n.treatment > 2*n.care_ticks:
@@ -1624,6 +1692,20 @@ func restore(data: Dictionary) -> bool:
 		next_adaptive = data.adaptive_care
 		next_mutations = data.mutations
 		next_intensive = data.intensive
+	var next_sharing: bool = false
+	var next_peer_sent: int = 0
+	var next_peer_learned: int = 0
+	if not old_sharing:
+		if not data.get("sharing_enabled") is bool:
+			return false
+		for field in ["peer_sent","peer_learned"]:
+			if not data.get(field) is int or data[field] < 0:
+				return false
+		if data.peer_learned > data.peer_sent:
+			return false
+		next_sharing = data.sharing_enabled
+		next_peer_sent = data.peer_sent
+		next_peer_learned = data.peer_learned
 	seed_value = data.seed
 	rng.seed = seed_value
 	rng.state = data.rng
@@ -1651,6 +1733,10 @@ func restore(data: Dictionary) -> bool:
 	adaptive_care = next_adaptive
 	mutation_total = next_mutations
 	intensive_total = next_intensive
+	sharing_enabled = next_sharing
+	peer_sent = next_peer_sent
+	peer_learned = next_peer_learned
+	peer_pending.clear()
 	returned_total = next_returned
 	returned_parts = next_returned_parts
 	delivered_total = next_delivered

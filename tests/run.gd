@@ -892,6 +892,83 @@ func _initialize() -> void:
 			n.erase(field)
 	check(restored.restore(v14) and not restored.adaptive_care and not restored.mutation_enabled and restored.nodes[0].immunity == care.nodes[0].immunity,"v14 migration preserves existing immunity with new modes off")
 	print("Fictional evolution benchmark: mutations=",variants.mutation_total," cases=",variants.outbreak.cases," adaptive_duration=",care.outbreak.last_duration," standard_duration=",standard_care.outbreak.last_duration," intensive=",care.intensive_total)
+	# Peer priors use paid, compatible, directly linked teaching, not
+	# fabricated recipient observations or same-tick policy cascades.
+	var mentor_sim = Model.new(913)
+	mentor_sim._add(Vector2i.RIGHT,0,"processor")
+	mentor_sim._add(Vector2i(2,0),1,"processor")
+	mentor_sim._add(Vector2i(3,0),2,"processor")
+	mentor_sim.nodes[1].trials[3] = Model.SHARE_MIN_TRIALS
+	mentor_sim.nodes[1].policy[3] = 2.0
+	mentor_sim.tick = 14
+	var isolated_learning = Model.new(0)
+	check(isolated_learning.restore(mentor_sim.snapshot()),"Matched peer teaching fixture")
+	mentor_sim.sharing_enabled = true
+	mentor_sim._power_tick(false,false)
+	isolated_learning._power_tick(false,false)
+	check(mentor_sim.peer_sent == 1 and mentor_sim.peer_learned == 1,"Paid lesson delivered to compatible direct neighbor")
+	check(is_equal_approx(mentor_sim.nodes[2].policy[3],0.5) and mentor_sim.nodes[2].trials[3] == 0,"Discounted prior without invented local observation")
+	check(mentor_sim.nodes[3].peer_mask == 0,"Unobserved lesson does not cascade")
+	check(is_equal_approx(mentor_sim.power.used-isolated_learning.power.used,Model.SHARE_ENERGY),"Lesson pays actual simulated energy")
+	var teaching_ledger: Dictionary = mentor_sim.power
+	check(absf(teaching_ledger.generated+teaching_ledger.stored_before-teaching_ledger.used-teaching_ledger.lost-teaching_ledger.unused-teaching_ledger.stored_after)<0.00001,"Teaching energy conservation")
+	check(restored.restore(mentor_sim.snapshot()) and restored.snapshot() == mentor_sim.snapshot(),"Peer prior and counters persist")
+	mentor_sim.tick += Model.SHARE_INTERVAL
+	mentor_sim._power_tick(false,false)
+	check(mentor_sim.peer_sent == 1,"Same recipient slot not taught repeatedly")
+	var bad_peer = mentor_sim.snapshot()
+	bad_peer.nodes[2].peer_mask = 64
+	check(not restored.restore(bad_peer),"Reject invalid peer mask")
+	var v15 = mentor_sim.snapshot()
+	v15.version = 15
+	for field in ["sharing_enabled","peer_sent","peer_learned"]:
+		v15.erase(field)
+	for n in v15.nodes:
+		n.erase("peer_mask")
+	check(restored.restore(v15) and not restored.sharing_enabled and restored.peer_sent == 0,"v15 migration leaves sharing disabled")
+	# Matched regional experiments are observational, not assertions
+	# that an optional policy must always outperform the control.
+	for study_seed in [11,29,71]:
+		var cohort = Model.new(study_seed)
+		for i in range(1,36):
+			var x: int = i%6
+			var y: int = floori(float(i)/6)
+			cohort._add(Vector2i(x,y),i-1 if x>0 else i-6,"collector" if i%5 == 0 else "processor")
+		var independent = Model.new(0)
+		check(independent.restore(cohort.snapshot()),"Matched regional learning seed")
+		cohort.sharing_enabled = true
+		var peer_energy: float = 0.0
+		var independent_energy: float = 0.0
+		for i in range(180):
+			cohort.step(false)
+			independent.step(false)
+			peer_energy += cohort.power.used
+			independent_energy += independent.power.used
+		check(cohort.peer_learned <= cohort.peer_sent and independent.peer_sent == 0,"Regional learning counters valid")
+		check(cohort.work_total > 0 and independent.work_total > 0,"Both regional arms perform useful work")
+		print("Regional learning seed ",study_seed,": shared work=",cohort.work_total," energy=",peer_energy," lessons=",cohort.peer_learned," control work=",independent.work_total," energy=",independent_energy)
+		# Three concurrent fictional strains in the same fixed topology;
+		# compare adaptive and standard care from an identical snapshot.
+		var mixed = Model.new(study_seed)
+		for i in range(1,36):
+			var x: int = i%6
+			var y: int = floori(float(i)/6)
+			mixed._add(Vector2i(x,y),i-1 if x>0 else i-6,"collector" if i%5 == 0 else "processor")
+		var mixed_control = Model.new(0)
+		check(mixed_control.restore(mixed.snapshot()),"Matched mixed-strain experiment")
+		for sim in [mixed,mixed_control]:
+			sim.sharing_enabled = false
+			sim.mutation_enabled = true
+			for pair in [[1,1],[13,2],[25,3]]:
+				check(sim.inject_infection(pair[0],pair[1]),"Mixed-strain fixture injection")
+		mixed.adaptive_care = true
+		for i in range(160):
+			mixed.step(false)
+			mixed_control.step(false)
+			var mixed_ledger: Dictionary = mixed.power
+			check(absf(mixed_ledger.generated+mixed_ledger.stored_before-mixed_ledger.used-mixed_ledger.lost-mixed_ledger.unused-mixed_ledger.stored_after)<0.00001,"Regional mixed-strain energy conservation")
+		check(restored.restore(mixed.snapshot()),"Mixed-strain final state validates")
+		print("Mixed regional seed ",study_seed,": adaptive active=",mixed.infected_count()," peak=",mixed.outbreak.peak," recovered=",mixed.outbreak.recovered," intensive=",mixed.intensive_total," control active=",mixed_control.infected_count()," peak=",mixed_control.outbreak.peak," recovered=",mixed_control.outbreak.recovered)
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")
