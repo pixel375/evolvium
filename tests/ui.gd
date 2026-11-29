@@ -215,5 +215,28 @@ func _run() -> void:
 		await process_frame
 	check(game.paused and game.model.tick == tick_before_step+1,"Single step finishes exactly one tick")
 	await _capture("overview")
+	# Isolated model fixture within the graphical scene; never touches
+	# the user's saved organism or real hardware.
+	game.model = game.Model.new(61)
+	game.model.growth_mode = 3
+	game.model._add(Vector2i.RIGHT,0,"processor")
+	game.model._add(Vector2i.DOWN,0,"collector")
+	game.model._add(Vector2i(1,1),1,"processor")
+	game.model.nodes[0].energy = 18.0
+	game.model.nodes[1].energy = 3.0
+	game.model.nodes[2].energy = 8.0
+	game.model.nodes[3].health = 50.0
+	game.selected = 3
+	game._refresh()
+	check(not game.repair_button.disabled and game.reconnect_target == 2,"Maintenance offers valid actions")
+	game.repair_button.pressed.emit()
+	check(game.model.nodes[3].health == 85.0,"Repair button changes actual health")
+	game.reconnect_button.pressed.emit()
+	check(game.model.nodes[3].parent == 2,"Reconnect button changes actual topology")
+	game.center_button.pressed.emit()
+	check(not game.follow and game.camera.zoom.x >= 0.8,"Center selected component")
+	game.parent_button.pressed.emit()
+	check(game.selected == 2,"Upstream navigation selects parent")
+	await _capture("maintenance")
 	print("Graphical input tests: ",failures," failures")
 	quit(0 if failures == 0 else 1)

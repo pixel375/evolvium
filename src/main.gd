@@ -146,6 +146,18 @@ var copper_meter: ProgressBar
 var copper_caption: Label
 var power_caption: Label
 var step_button: Button
+var repair_button: Button
+var repair_hint: Label
+var reconnect_button: Button
+var reconnect_next: Button
+var reconnect_hint: Label
+var reconnect_target: int = -1
+var reconnect_index: int = 0
+var reconnect_anchor: int = -1
+var parent_button: Button
+var center_button: Button
+var overlay_legend: Label
+var selection_actions: VBoxContainer
 
 func _ready() -> void:
 	_install_input_actions()
@@ -259,6 +271,8 @@ func _ready() -> void:
 		overlay_picker.add_item(name)
 	overlay_picker.item_selected.connect(func(index): overlay = index; render_elapsed = 1.0)
 	overview.add_child(overlay_picker)
+	overlay_legend = _label(overview)
+	overlay_picker.item_selected.connect(func(_index): _refresh_if_ready())
 	_section(overview,"SELECTED COMPONENT")
 	selected_card = _card(overview)
 	var selected_row = HBoxContainer.new()
@@ -271,11 +285,32 @@ func _ready() -> void:
 	selection_health = _meter(selected_card,Color("#72d9a8"))
 	selection_energy_text = _label(selected_card)
 	selection_energy = _meter(selected_card,Color("#edc56d"))
+	var navigation = HBoxContainer.new()
+	selected_card.add_child(navigation)
+	center_button = _button(navigation,"Center",_center_selection)
+	parent_button = _button(navigation,"Upstream",_select_parent)
+	center_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	parent_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	selection_build_button = _button(selected_card,"Build near selected chip",_open_install)
-	inspect = _label(overview)
-	damage_button = _button(overview,"Disable component",_damage_selected)
-	recycle_button = _button(overview,"Dismantle leaf",_dismantle)
+	selection_actions = _card(overview)
+	_section(selection_actions,"MAINTENANCE")
+	repair_hint = _label(selection_actions)
+	repair_button = Button.new()
+	repair_button.text = "Repair"
+	repair_button.custom_minimum_size.y = 36
+	selection_actions.add_child(repair_button)
+	repair_button.pressed.connect(func(): _run_action(_repair_chip.bind(selected)))
+	reconnect_hint = _label(selection_actions)
+	reconnect_next = _button(selection_actions,"Choose alternate link",_cycle_reconnect)
+	reconnect_button = Button.new()
+	reconnect_button.text = "Reconnect"
+	reconnect_button.custom_minimum_size.y = 36
+	selection_actions.add_child(reconnect_button)
+	reconnect_button.pressed.connect(func(): _run_action(_reconnect_chip.bind(selected,reconnect_target)))
+	recycle_button = _button(selection_actions,"Dismantle leaf",_dismantle)
 	power_plan_button = _button(overview,"Plan regional power",_toggle_power_plan)
+	_section(overview,"COMPONENT DETAILS")
+	inspect = _label(overview)
 	_label(overview).text = "Mouse: click to inspect, wheel to zoom, right drag to pan. Controller: sticks/ triggers, Y selects at reticle, LB/RB switch tabs, D-pad/A operate menus."
 	_make_workshop(_fixed_page("Build"))
 	var lab = _page("Lab")
@@ -287,6 +322,7 @@ func _ready() -> void:
 	_button(lab,"Open slot",_open_slot)
 	_button(lab,"Clone to empty laboratory",_clone_slot)
 	_section(lab,"EXPERIMENTS")
+	damage_button = _button(lab,"Disable selected component",_damage_selected)
 	infection_picker = Choice.new()
 	infection_picker.add_item("Parasite",1)
 	infection_picker.add_item("Thermal",2)
@@ -982,6 +1018,50 @@ func _at_boundary() -> bool:
 		return false
 	return true
 
+func _center_selection() -> void:
+	if selected < 0 or selected >= model.nodes.size() or model.nodes[selected].retired:
+		return
+	follow = false
+	camera.zoom = Vector2.ONE*maxf(camera.zoom.x,0.8)
+	var offset = Vector2(DOCK_WIDTH*0.5 if dock.visible else 0.0,-9.0)
+	camera.position = Vector2(model.nodes[selected].pos)*CELL+offset/camera.zoom
+	camera.force_update_scroll()
+
+func _select_parent() -> void:
+	if selected > 0 and selected < model.nodes.size() and not model.nodes[selected].retired:
+		selected = model.nodes[selected].parent
+		_center_selection()
+
+func _repair_chip(id: int) -> void:
+	var reason: String = model.repair_blocker(id)
+	status.text = "Component repaired" if reason.is_empty() and model.repair_selected(id) else reason
+
+func _cycle_reconnect() -> void:
+	reconnect_index += 1
+
+func _reconnect_chip(id: int, target: int) -> void:
+	var reason: String = model.reconnect_blocker(id,target)
+	status.text = "Connection changed to #%d" % target if reason.is_empty() and model.reconnect_selected(id,target) else reason
+
+func _refresh_maintenance() -> void:
+	var valid: bool = selected >= 0 and selected < model.nodes.size() and not model.nodes[selected].retired
+	selection_actions.get_parent().visible = valid and selected > 0
+	center_button.disabled = not valid
+	parent_button.disabled = not valid or selected == 0
+	var reason: String = model.repair_blocker(selected)
+	repair_button.text = "Repair · %d Bits + %d Cu" % [Model.REPAIR_BITS,Model.REPAIR_COPPER]
+	repair_button.disabled = not reason.is_empty()
+	repair_hint.text = "Restore up to 35 health (failed chip to 65%)" if reason.is_empty() else reason
+	if selected != reconnect_anchor:
+		reconnect_anchor = selected
+		reconnect_index = 0
+	var options: Array[int] = model.reconnect_options(selected)
+	reconnect_target = options[posmod(reconnect_index,options.size())] if not options.is_empty() else -1
+	reconnect_next.visible = options.size() > 1
+	reconnect_button.disabled = reconnect_target < 0
+	reconnect_button.text = "Reconnect · %d Bits + %d Cu" % [Model.REROUTE_BITS,Model.REROUTE_COPPER]
+	reconnect_hint.text = "New upstream #%d · supply %.1f (estimated)" % [reconnect_target,model.nodes[reconnect_target].energy] if reconnect_target >= 0 else "No affordable powered alternate link"
+
 func _damage_selected() -> void:
 	if _at_boundary():
 		if selected <= 0 or selected >= model.nodes.size() or model.nodes[selected].health <= 0.0:
@@ -1263,6 +1343,8 @@ func _refresh() -> void:
 	sharing_button.text = "Peer learning on" if model.sharing_enabled else "Peer learning off"
 	growth_learning_button.text = "Experimental construction learning: on" if model.growth_learning_enabled else "Experimental construction learning: off"
 	var chosen: String = chosen_kind
+	overlay_legend.text = ["Teal: powered · dim: unpowered","Blue: cool · red: hot","Dark: low supply · gold: high supply","Red: damaged · green: healthy","Colored dots: mapped deposits · dim: exhausted","Red: infected · amber: isolated · green: immune"][overlay]
+	_refresh_maintenance()
 	if tabs.current_tab == 1:
 		_refresh_workshop()
 	elif tabs.current_tab == 4:
@@ -1273,7 +1355,7 @@ func _refresh() -> void:
 	damage_button.disabled = selected <= 0 or selected >= model.nodes.size() or model.nodes[selected].health <= 0.0
 	inject_button.disabled = selected < 0 or selected >= model.nodes.size() or model.nodes[selected].health <= 0.0 or model.nodes[selected].infection != 0
 	inspect.text = "Select a component to inspect"
-	selected_card.get_parent().visible = selected >= 0 and selected < model.nodes.size()
+	selected_card.get_parent().visible = selected >= 0 and selected < model.nodes.size() and not model.nodes[selected].retired
 	if selected >= 0 and selected < model.nodes.size():
 		var n: Dictionary = model.nodes[selected]
 		selection_title.text = "%s #%d" % [Items.NAMES.get(n.kind,"Core"),n.id]
@@ -1449,7 +1531,12 @@ func _draw() -> void:
 	for job in model.jobs:
 		if job.mode == "place":
 			var marker: Vector2 = Vector2(job.pos)*CELL
-			draw_rect(Rect2(marker-Vector2(9,9),Vector2(18,18)),Color("#ffcf66"),false,1.5)
+			var ratio: float = float(job.done)/float(job.total)
+			draw_rect(Rect2(marker-Vector2(10,10),Vector2(20,20)),Color("#2f342b"))
+			draw_rect(Rect2(marker-Vector2(10,10),Vector2(20,20)),Color("#ffcf66"),false,1.5)
+			draw_rect(Rect2(marker-Vector2(8,8),Vector2(16.0*ratio,16)),Color("#b58b4b"))
+			if detail:
+				draw_arc(marker,15.0,-PI/2.0,-PI/2.0+TAU*maxf(0.001,ratio),24,Color("#ffcf66"),2.0,true)
 	for id in model.spatial.query(lo,hi):
 		var n: Dictionary = model.nodes[id]
 		var p: Vector2 = Vector2(n.pos)*CELL
@@ -1459,6 +1546,8 @@ func _draw() -> void:
 				var color = Color("#167b83") if n.energy > 0.5 else Color("#263741")
 				draw_line(q,p,color.darkened(0.5),4.0,true)
 				draw_line(q,p,color,1.8,true)
+				if selected == n.id or selected == n.parent:
+					draw_line(q,p,Color("#e1b968"),2.3,true)
 				if detail and n.health > 0.0 and model.nodes[n.parent].health > 0.0:
 					var phase: float = fmod(elapsed*0.7+float(n.id)*0.17,1.0)
 					if model.signal_recent(n.parent,n.id):
@@ -1517,6 +1606,10 @@ func _draw() -> void:
 				draw_circle(p+Vector2(size/4.0,-size/4.0),1.7,color.lightened(0.3) if n.energy > 0.5 else Color("#354652"))
 		if selected == n.id:
 			draw_rect(rect.grow(4.0),Color("#ffcf66"),false,2.0)
+			if reconnect_target >= 0 and tabs.current_tab == 0 and dock.visible:
+				var candidate_point: Vector2 = Vector2(model.nodes[reconnect_target].pos)*CELL
+				draw_line(p,candidate_point,Color("#bda1ff"),2.0,true)
+				draw_circle(candidate_point,3.0,Color("#bda1ff"))
 
 	draw_ms = float(Time.get_ticks_usec()-start)/1000.0
 
@@ -1571,6 +1664,16 @@ func _draw_chip(n: Dictionary, p: Vector2, rect: Rect2, tint: Color) -> void:
 			if n.kind == "core":
 				draw_circle(p,rect.size.x*0.24,color.darkened(0.1))
 				draw_arc(p,rect.size.x*(0.31+0.025*sin(elapsed*3.0)),0.0,TAU,24,color,1.2,true)
+			elif n.kind == "security":
+				draw_circle(p,4.5,color.darkened(0.25))
+				draw_arc(p,6.0,0.0,TAU,18,color,1.1,true)
+			elif n.kind == "cooler":
+				for i in [-1,0,1]:
+					draw_line(p+Vector2(-5,float(i)*3),p+Vector2(5,float(i)*3),color,1.0)
+			else:
+				for x in [-1,1]:
+					for y in [-1,1]:
+						draw_rect(Rect2(p+Vector2(x,y)*3-Vector2.ONE,Vector2.ONE*2),color.darkened(0.15))
 	if camera.zoom.x >= 0.6:
 		for pin in [-1,0,1]:
 			var off: float = float(pin)*rect.size.x/4.0

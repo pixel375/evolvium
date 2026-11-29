@@ -655,7 +655,7 @@ func _initialize() -> void:
 	check(parallel.active_workers() == 2,"Two worker lanes")
 	var parallel_copy = Model.new(0)
 	check(parallel_copy.restore(parallel.snapshot()),"Concurrent progress restore")
-	for i in range(99):
+	for i in range(Model.FABRICATE_TICKS-1):
 		parallel.step(false)
 		parallel_copy.step(false)
 		var ledger_parallel: Dictionary = parallel.power
@@ -1303,6 +1303,38 @@ func _initialize() -> void:
 	check(old_install.queue_install("processor",0,false,Vector2i.RIGHT),"Legacy install fixture")
 	old_install.jobs[0].total = Model.LEGACY_INSTALL_TICKS+Model.LEGACY_DISTANCE_TICKS
 	check(restored.restore(old_install.snapshot()),"Existing long installation duration remains valid")
+	# Manual management charges exact resources and preserves graph
+	# invariants. A working alternate may be chosen by the player.
+	var management = Model.new(61)
+	management._add(Vector2i.RIGHT,0,"processor")
+	management._add(Vector2i.DOWN,0,"collector")
+	management._add(Vector2i(1,1),1,"processor")
+	management.nodes[0].energy = 18.0
+	management.nodes[1].energy = 3.0
+	management.nodes[2].energy = 8.0
+	management.nodes[3].health = 50.0
+	var management_bits: int = management.bits
+	var management_copper: int = management.stock[0]
+	check(management.repair_selected(3) and management.nodes[3].health == 85.0,"Manual repair restores actual damage")
+	check(management.bits == management_bits-Model.REPAIR_BITS and management.stock[0] == management_copper-Model.REPAIR_COPPER,"Manual repair pays full recipe")
+	check(not management.repair_selected(2),"Full health cannot consume repair")
+	check(management.reconnect_options(3) == [2],"Alternate link is adjacent and older")
+	check(not management.reconnect_selected(1,3),"Reject downstream cycle")
+	check(management.reconnect_selected(3,2) and management.nodes[3].parent == 2,"Manual reconnection changes upstream")
+	check(management.bits == management_bits-Model.REPAIR_BITS-Model.REROUTE_BITS and management.stock[0] == management_copper-Model.REPAIR_COPPER-Model.REROUTE_COPPER,"Reconnection paid once")
+	check(not management.reconnect_selected(3,2),"No payment for unchanged connection")
+	management.damage(3)
+	check(management.repair_selected(3) and management.nodes[3].health == 65.0,"Manual failed-part repair")
+	check(restored.restore(management.snapshot()) and restored.snapshot() == management.snapshot(),"Manual management preserves valid save")
+	# Compare actual policy outcomes without asserting that more chips
+	# always means better play.
+	for mode in range(Model.GROWTH_MODES.size()):
+		var policy_world = Model.new(2026)
+		policy_world.growth_mode = mode
+		for i in range(600):
+			policy_world.step()
+		check(restored.restore(policy_world.snapshot()),"Growth policy outcome validates")
+		print("Growth mode comparison ",Model.GROWTH_MODES[mode],": nodes=",policy_world.occupied.size()," work=",policy_world.work_total," Cu=",policy_world.stock[0]," Bits=",policy_world.bits)
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

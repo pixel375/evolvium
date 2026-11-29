@@ -1318,6 +1318,79 @@ func _power_tick(adaptive: bool = true, allow_research: bool = true, allow_prosp
 # Reconnect a stranded node to an older adjacent powered node. Older IDs
 # preserve the topological order and guarantee no cycles. This is a single
 # active parent failover, not a simultaneous multi-path power network.
+# Manual maintenance uses the same material price as automatic failed
+# component repair. Healthy components cannot consume a repair order.
+func repair_blocker(id: int) -> String:
+	if id <= 0 or id >= nodes.size() or nodes[id].retired:
+		return "Select a non-core component"
+	var n: Dictionary = nodes[id]
+	if n.health >= 100.0:
+		return "Already at full health"
+	if n.infection != 0 or n.isolated:
+		return "Recover from infection first"
+	var parent: Dictionary = nodes[n.parent]
+	if parent.health <= 0.0 or parent.energy < 0.1 or parent.isolated:
+		return "Needs a working upstream connection"
+	for job in jobs:
+		if job.mode == "replace" and job.target == id:
+			return "Replacement is already queued"
+	if bits < REPAIR_BITS or stock[0] < REPAIR_COPPER:
+		return "Need %d Bits and %d copper" % [REPAIR_BITS,REPAIR_COPPER]
+	return ""
+
+func repair_selected(id: int) -> bool:
+	if not repair_blocker(id).is_empty():
+		return false
+	var n: Dictionary = nodes[id]
+	bits -= REPAIR_BITS
+	stock[0] -= REPAIR_COPPER
+	if n.health <= 0.0:
+		n.health = 65.0
+		n.heat = 20.0
+	else:
+		n.health = minf(100.0,n.health+35.0)
+	repairs += 1
+	_log("Manual repair #%d" % id)
+	return true
+
+# Explicit reconnection may replace an otherwise working parent, but
+# the older-ID rule preserves the ordered, acyclic power topology.
+func reconnect_blocker(id: int, candidate: int) -> String:
+	if id <= 0 or id >= nodes.size() or nodes[id].retired or nodes[id].health <= 0.0 or nodes[id].isolated:
+		return "Select a functioning non-core component"
+	if candidate < 0 or candidate >= id or candidate == nodes[id].parent:
+		return "No alternate upstream connection"
+	var n: Dictionary = nodes[id]
+	var p: Dictionary = nodes[candidate]
+	if (p.pos-n.pos).length_squared() != 1 or p.retired or p.health <= 0.0 or p.isolated or p.infection != 0 or p.energy < 1.0:
+		return "Alternate upstream component unavailable"
+	for job in jobs:
+		if job.mode == "replace" and job.target == id:
+			return "Replacement is already queued"
+	if bits < REPAIR_BITS+REROUTE_BITS or stock[0] < REPAIR_COPPER+REROUTE_COPPER:
+		return "Need %d spendable Bits and %d copper" % [REROUTE_BITS,REROUTE_COPPER]
+	return ""
+
+func reconnect_options(id: int) -> Array[int]:
+	var options: Array[int] = []
+	if id <= 0 or id >= nodes.size():
+		return options
+	for direction in DIRECTIONS:
+		var candidate: int = occupied.get(nodes[id].pos+direction,-1)
+		if reconnect_blocker(id,candidate).is_empty():
+			options.append(candidate)
+	return options
+
+func reconnect_selected(id: int, candidate: int) -> bool:
+	if not reconnect_blocker(id,candidate).is_empty():
+		return false
+	bits -= REROUTE_BITS
+	stock[0] -= REROUTE_COPPER
+	nodes[id].parent = candidate
+	reroutes += 1
+	_log("Manual reconnection #%d to #%d" % [id,candidate])
+	return true
+
 func try_reroute(id: int) -> bool:
 	if id <= 0 or id >= nodes.size() or bits < REPAIR_BITS+REROUTE_BITS or stock[0] < REPAIR_COPPER+REROUTE_COPPER:
 		return false
