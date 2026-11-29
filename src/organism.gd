@@ -1,7 +1,12 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 20
+const VERSION = 21
+const GROWTH_TRIAL_LIMIT = 64
+const GROWTH_TRIAL_INTERVAL = 10
+const GROWTH_TRIAL_SAMPLES = 6
+const GROWTH_LEARN_MIN = 4
+const GROWTH_LEARN_WEIGHT = 0.6
 const SIGNAL_MIN_POWER = 0.15
 const SIGNAL_SCORE_SAMPLES = 8
 const GROWTH_CANDIDATES = 12
@@ -144,6 +149,9 @@ var withheld_bits: int = 0
 var service_total: int = 0
 var diagnostic_surveys: int = 0
 var growth_decision: String = "Observing frontier"
+# Only actual autonomous construction starts a deployment trial.
+var growth_trials: Dictionary = {}
+var growth_experience: Dictionary = {}
 var growth_outgoing = PackedFloat64Array()
 # Transient addressed packets: at most two per processor per tick.
 var signal_pending: Array[Vector2i] = []
@@ -640,6 +648,13 @@ func _survey_copper(n: Dictionary, specialized: bool = true, radius_limit: int =
 	return false
 
 func _mine(pos: Vector2i, hub: int = -1) -> bool:
+	# Mature circuits revisit exhausted sites often. Skip allocation,
+	# warehouse accounting and deposit generation on known empty sites.
+	var surface: Array = deposits.get(pos,[])
+	if not surface.is_empty() and surface[1] == 0:
+		var deep_site: Array = deep_deposits.get(pos,[])
+		if not deep_site.is_empty() and deep_site[1] == 0:
+			return false
 	var local_store: bool = hub_stock.has(hub) and hub_auto.has(hub) and hub_committed(hub) < HUB_CAPACITY
 	var destination: Array = hub_stock[hub] if local_store else stock
 	# Stable, finite deposits sampled only when a location is reached.
@@ -766,11 +781,13 @@ func _signal_target(n: Dictionary) -> int:
 			return id
 	return -1
 
-func _queue_tasks(n: Dictionary, _live_children: int) -> void:
+func _queue_tasks(n: Dictionary, _live_children: int) -> int:
 	if (tick + int(n.id)) % 3 == 0:
 		n.tasks[0] = mini(TASK_CAP, n.tasks[0] + 1)
-	if _signal_target(n) >= 0:
+	var target: int = _signal_target(n)
+	if target >= 0:
 		n.tasks[1] = mini(TASK_CAP, n.tasks[1] + 1)
+	return target
 
 # The originating task pays the normal processing energy. Delivery
 # occurs after all nodes have executed, so earlier IDs cannot receive
@@ -819,7 +836,7 @@ func _diagnostic_survey(n: Dictionary) -> void:
 		diagnostic_surveys += 1
 		return
 
-func _complete_tasks(n: Dictionary, capacity: int) -> int:
+func _complete_tasks(n: Dictionary, capacity: int, signal_target: int = -2) -> int:
 	var done: int = 0
 	for i in range(capacity):
 		var kind: int = 0 if n.tasks[0] > 0 else 1
@@ -830,7 +847,11 @@ func _complete_tasks(n: Dictionary, capacity: int) -> int:
 		if kind == 0:
 			_diagnostic_survey(n)
 		elif power_phase == 2:
-			signal_pending.append(Vector2i(n.id,_signal_target(n)))
+			# The same node cannot alter links between queueing and
+			# completing tasks, so reuse its exact live target.
+			if signal_target == -2:
+				signal_target = _signal_target(n)
+			signal_pending.append(Vector2i(n.id,signal_target))
 		done += 1
 	n.work += done
 	work_total += done
@@ -1165,7 +1186,7 @@ func _power_advance(limit: int) -> bool:
 		var experimental: bool = false
 		var eligible: bool = false
 		if processing and not n.isolated:
-			_queue_tasks(n, child_counts[id])
+			var signal_target: int = _queue_tasks(n, child_counts[id])
 			action = 0 if n.infection == 3 and tick % 2 == 0 else _choose_action(n, remaining, power_adaptive)
 			n.action = action
 			work_cost = _action_cost(n, action)
@@ -1178,7 +1199,7 @@ func _power_advance(limit: int) -> bool:
 					work_cost = MK2_COST
 			remaining -= work_cost
 			used += work_cost
-			completed = _complete_tasks(n, ACTION_CAPACITY[action])
+			completed = _complete_tasks(n, ACTION_CAPACITY[action],signal_target)
 			if eligible and completed == 1:
 				_record_trial(n, experimental, work_cost)
 		# Every powered component can access its local deposit in this prototype.
@@ -1453,6 +1474,8 @@ func _finish_step(allow_growth: bool) -> void:
 		if copper_drought >= SCARCITY_WAIT and stock[0] <= REPAIR_COPPER and tick % SCARCITY_WAIT == 0:
 			_reclaim_dormant_leaf()
 		_plan_power()
+	if tick % GROWTH_TRIAL_INTERVAL == 0 and not growth_trials.is_empty():
+		_observe_growth_trials()
 	if allow_growth and tick % AUTO_INTERVAL == 0:
 		_auto_logistics()
 	if allow_growth and tick % 12 == 0:
@@ -1538,8 +1561,42 @@ func _growth_candidate(parent: Dictionary, pos: Vector2i) -> Dictionary:
 		score += 1.0 if kind == "cooler" or kind == "generator" else 0.0
 		score += 0.25 if known.is_empty() else 0.0
 		score -= 0.5 if not known.is_empty() and known[1] == 0 else 0.0
+		score += growth_prior(kind)
 		return {"parent":parent.id,"pos":pos,"kind":kind,"score":score,"reason":reason}
 	return {}
+
+# Deployment experience is a measured early-life reliability prior,
+# not a proof of useful output or a causal comparison between designs.
+func _start_growth_trial(id: int) -> void:
+	if growth_trials.size() >= GROWTH_TRIAL_LIMIT:
+		return
+	growth_trials[id] = {"kind":nodes[id].kind,"samples":0,"powered":0}
+
+func _observe_growth_trials() -> void:
+	for id in growth_trials.keys():
+		var trial: Dictionary = growth_trials[id]
+		var n: Dictionary = nodes[id]
+		if n.kind != trial.kind:
+			# A manual replacement is a different design, not evidence.
+			growth_trials.erase(id)
+			continue
+		trial.samples += 1
+		if not n.retired and not n.isolated and n.health >= 50.0 and n.energy >= 0.5:
+			trial.powered += 1
+		if trial.samples < GROWTH_TRIAL_SAMPLES:
+			continue
+		var experience: Dictionary = growth_experience.get(trial.kind,{"count":0,"sum":0.0})
+		var result: float = float(trial.powered)/float(GROWTH_TRIAL_SAMPLES)
+		experience.count += 1
+		experience.sum += result
+		growth_experience[trial.kind] = experience
+		growth_trials.erase(id)
+
+func growth_prior(kind: String) -> float:
+	var experience: Dictionary = growth_experience.get(kind,{})
+	if experience.is_empty() or experience.count < GROWTH_LEARN_MIN:
+		return 0.0
+	return GROWTH_LEARN_WEIGHT*(2.0*experience.sum/float(experience.count)-1.0)
 
 func _grow_frontier() -> void:
 	var best: Dictionary = {}
@@ -1554,6 +1611,7 @@ func _grow_frontier() -> void:
 		return
 	_pay(best.kind)
 	_add(best.pos,best.parent,best.kind)
+	_start_growth_trial(nodes.size()-1)
 	growth_decision = "%s · %s" % [best.kind,best.reason]
 	_log("Built %s #%d: %s" % [best.kind,nodes.size()-1,best.reason])
 
@@ -1611,7 +1669,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision, "growth_trials":growth_trials.duplicate(true), "growth_experience":growth_experience.duplicate(true)}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -1635,7 +1693,8 @@ func restore(data: Dictionary) -> bool:
 	var old_economy: bool = old_scarcity or data.get("version") == 17
 	var old_frontier: bool = old_economy or data.get("version") == 18
 	var old_signals: bool = old_frontier or data.get("version") == 19
-	if (not old_signals and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_growth_learning: bool = old_signals or data.get("version") == 20
+	if (not old_growth_learning and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -2074,6 +2133,25 @@ func restore(data: Dictionary) -> bool:
 			return false
 		next_diagnostic_surveys = data.diagnostic_surveys
 		next_growth_decision = data.growth_decision
+	var next_growth_trials: Dictionary = {}
+	var next_growth_experience: Dictionary = {}
+	if not old_growth_learning:
+		if not data.get("growth_trials") is Dictionary or data.growth_trials.size() > GROWTH_TRIAL_LIMIT or not data.get("growth_experience") is Dictionary or data.growth_experience.size() > COST.size():
+			return false
+		for id in data.growth_trials:
+			if not id is int or id <= 0 or id >= incoming.size():
+				return false
+			var trial = data.growth_trials[id]
+			if not trial is Dictionary or not COST.has(trial.get("kind")) or not trial.get("samples") is int or not trial.get("powered") is int:
+				return false
+			if trial.samples < 0 or trial.samples >= GROWTH_TRIAL_SAMPLES or trial.powered < 0 or trial.powered > trial.samples:
+				return false
+			next_growth_trials[id] = trial.duplicate()
+		for kind in data.growth_experience:
+			var experience = data.growth_experience[kind]
+			if not COST.has(kind) or not experience is Dictionary or not experience.get("count") is int or experience.count < 1 or experience.count > incoming.size() or not experience.get("sum") is float or not is_finite(experience.sum) or experience.sum < 0.0 or experience.sum > float(experience.count)+0.000001:
+				return false
+			next_growth_experience[kind] = experience.duplicate()
 	seed_value = data.seed
 	rng.seed = seed_value
 	rng.state = data.rng
@@ -2112,6 +2190,8 @@ func restore(data: Dictionary) -> bool:
 	service_total = next_service
 	diagnostic_surveys = next_diagnostic_surveys
 	growth_decision = next_growth_decision
+	growth_trials = next_growth_trials
+	growth_experience = next_growth_experience
 	growth_outgoing.clear()
 	signal_pending.clear()
 	signals_ok = next_signals_ok

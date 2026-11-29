@@ -1188,6 +1188,37 @@ func _initialize() -> void:
 	long_survey.tick += 30
 	long_survey._power_tick(false,false,true)
 	check(long_survey.emergency_surveys == 1,"Depleted distant vein cannot be collected twice")
+	# Actual deployment observations influence only a bounded score.
+	var experience_model = Model.new(521)
+	for i in range(1,9):
+		experience_model._add(Vector2i(i,0),i-1,"processor" if i <= 4 else "resistor")
+		experience_model._start_growth_trial(i)
+		experience_model.nodes[i].energy = 2.0 if i <= 4 else 0.0
+	check(experience_model.growth_prior("processor") == 0.0,"No preference before observations")
+	for i in range(Model.GROWTH_TRIAL_SAMPLES-1):
+		experience_model._observe_growth_trials()
+	check(experience_model.growth_trials.size() == 8 and experience_model.growth_experience.is_empty(),"Incomplete observations do not count")
+	var experience_copy = Model.new(0)
+	check(experience_copy.restore(experience_model.snapshot()),"In-progress deployment observations restore")
+	experience_model._observe_growth_trials()
+	experience_copy._observe_growth_trials()
+	check(experience_copy.snapshot() == experience_model.snapshot(),"Deployment learning resumes deterministically")
+	check(is_equal_approx(experience_model.growth_prior("processor"),Model.GROWTH_LEARN_WEIGHT) and is_equal_approx(experience_model.growth_prior("resistor"),-Model.GROWTH_LEARN_WEIGHT),"Measured powered reliability yields bounded preference")
+	var wrong_growth = experience_model.snapshot()
+	wrong_growth.growth_experience.processor.sum = 5.0
+	check(not restored.restore(wrong_growth),"Reject impossible deployment score")
+	var old_v20 = experience_model.snapshot()
+	old_v20.version = 20
+	old_v20.erase("growth_trials")
+	old_v20.erase("growth_experience")
+	check(restored.restore(old_v20) and restored.growth_experience.is_empty() and restored.growth_trials.is_empty(),"v20 migration starts with no fabricated observations")
+	# Reused signal target must preserve the actual target and queued work.
+	var cached_signal = Model.new(87)
+	cached_signal._add(Vector2i.RIGHT,0,"processor")
+	cached_signal.tick = 1
+	cached_signal.power_phase = 2
+	var cached_target: int = cached_signal._queue_tasks(cached_signal.nodes[0],1)
+	check(cached_target == 1 and cached_signal._complete_tasks(cached_signal.nodes[0],2,cached_target) == 1 and cached_signal.signal_pending[0] == Vector2i(0,1),"Reuse exact current addressed target")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")
