@@ -1314,14 +1314,14 @@ func _refresh() -> void:
 		speed_buttons[i].set_pressed_no_signal((max_mode and i == 3) or (not max_mode and i < 3 and speed == [1.0,4.0,16.0][i]))
 	for i in range(overview_values.size()):
 		overview_values[i].text = str([model.occupied.size(),model.bits,model.tick,model.work_total][i])
-	copper_caption.text = "Copper  %d" % model.stock[0]
-	copper_meter.max_value = maxf(20.0,float(model.stock[0]))
+	copper_caption.text = "Copper  %d · recovery target %d" % [model.stock[0],model.copper_target()]
+	copper_meter.max_value = maxf(float(model.copper_target()),float(model.stock[0]))
 	copper_meter.value = model.stock[0]
 	power_caption.text = "Power %.1f generated · %.1f used\n%d infected" % [model.power.generated,model.power.used,model.infected_count()]
 	growth_picker.select(model.growth_mode)
 	growth_mode_hint.text = ["Steady growth · keeps 4 Cu for player builds","Fast growth · repair reserve only","Slow growth · keeps 12 Cu for player builds","No autonomous topology changes; repairs and mining continue"][model.growth_mode]
 	growth_status.text = model.growth_decision
-	if model.stock[0] <= Model.COPPER_PRESSURE:
+	if model.stock[0] <= model.copper_target():
 		growth_status.text += "\nCopper shortage"
 	details.text = "Tick CPU %.2f ms · Draw CPU %.2f ms\nRendered %d · Repairs %d\nProspected %d · Reroutes %d\nHubs %d · Auto orders %d\nPower plans %d · Built %d\nDetected %d · Recovered %d\nVariants %d · Extra care %d\nPeer lessons %d/%d" % [last_tick_ms,draw_ms,drawn_items,model.repairs,model.prospect_total,model.reroutes,model.hub_stock.size(),model.auto_orders,model.power_regions.size(),model.power_builds,model.outbreak.detected,model.outbreak.recovered,model.mutation_total,model.intensive_total,model.peer_learned,model.peer_sent]
 	details.text += "\nCopper pressure %d · Surveys %d · Reclaimed %d\nTreasury target %d · Mapped sites %d" % [model.copper_drought,model.emergency_surveys,model.reclaimed_leaves,model.treasury_target(),model.diagnostic_surveys]

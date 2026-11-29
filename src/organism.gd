@@ -23,6 +23,8 @@ const SERVICE_BITS = 1
 const SERVICE_ENERGY = 0.2
 const SERVICE_HEALTH = 0.5
 const COPPER_PRESSURE = 8
+const SILICON_PRESSURE = 3
+const ALUMINUM_PRESSURE = 2
 const SCARCITY_WAIT = 120
 const RECLAIM_MIN_AGE = 300
 const EMERGENCY_SURVEY_INTERVAL = 30
@@ -224,6 +226,17 @@ func _can_build(kind: String) -> bool:
 		if stock[i] < cost[i+1]:
 			return false
 	return true
+
+func copper_target() -> int:
+	# Trigger recovery BEFORE the growth reserve blocks affordable
+	# construction. Manual/Expansion retain the ordinary threshold.
+	return COPPER_PRESSURE+GROWTH_RESERVE[growth_mode]
+
+func _basic_target(material: int) -> int:
+	return [copper_target(),SILICON_PRESSURE,ALUMINUM_PRESSURE][material]
+
+func _needs_basic_materials() -> bool:
+	return stock[0] <= copper_target() or stock[1] <= SILICON_PRESSURE or stock[2] <= ALUMINUM_PRESSURE
 
 func _can_autobuild(kind: String) -> bool:
 	return growth_mode != 3 and _can_build(kind) and stock[0] >= COST[kind][1]+REPAIR_COPPER+GROWTH_RESERVE[growth_mode]
@@ -605,7 +618,7 @@ func _auto_logistics() -> void:
 			return
 		# Replenish one full recipe, only when a complete recipe is missing
 		# and extra central copper remains beyond the ordinary reserve.
-		if stock[0] >= COST[kind][1]+REPAIR_COPPER+AUTO_COPPER_BUFFER and queue_supply(kind,id):
+		if stock[0] >= COST[kind][1]+REPAIR_COPPER+maxi(AUTO_COPPER_BUFFER,GROWTH_RESERVE[growth_mode]) and queue_supply(kind,id):
 			auto_orders += 1
 			return
 
@@ -617,9 +630,10 @@ func _surface_vein(pos: Vector2i) -> Array:
 # Adjacent exploration only; never generate extra material at exhausted sites.
 # Select an available vein of the scarcest basic material without using the
 # simulation RNG. This is a preliminary resource-aware prospecting heuristic.
-func _prospect(n: Dictionary, extended: bool = false) -> bool:
+func _prospect(n: Dictionary, extended: bool = false, demand_only: bool = false) -> bool:
 	var chosen: Variant = null
 	var best_stock: int = 2147483647
+	var best_need: float = -INF
 	var directions: Array = DIRECTIONS + EXTRACTOR_RANGE if extended else DIRECTIONS
 	for direction in directions:
 		var pos: Vector2i = n.pos + direction
@@ -630,12 +644,23 @@ func _prospect(n: Dictionary, extended: bool = false) -> bool:
 			vein = _surface_vein(pos)
 		if vein[1] <= 0:
 			continue
-		if stock[vein[0]] < best_stock:
-			best_stock = stock[vein[0]]
+		var material: int = vein[0]
+		if demand_only:
+			var target: int = _basic_target(material)
+			if stock[material] > target:
+				continue
+			# Compare relative stock deficits rather than raw counts.
+			# Copper receives a small tie preference during construction pressure.
+			var need: float = float(target-stock[material])/float(target)
+			need += 0.1 if material == 0 else 0.0
+			if need > best_need:
+				best_need = need
+				chosen = pos
+		elif stock[material] < best_stock:
+			best_stock = stock[material]
 			chosen = pos
-	if chosen == null:
+	if chosen == null or not _mine(chosen):
 		return false
-	_mine(chosen)
 	prospect_total += 1
 	if extended:
 		extractor_total += 1
@@ -1205,9 +1230,17 @@ func _power_advance(limit: int) -> bool:
 				var released: float = minf(n.charge, 2.0 - remaining)
 				n.charge -= released
 				remaining += released
+		# Explicit queued orders get their paid power before discretionary
+		# computation/mining. Maintenance, infection care and storage
+		# safety above still take precedence; no free construction.
+		var build_cost: float = 0.0 if n.isolated else _construction_energy(id,remaining)
+		remaining -= build_cost
+		used += build_cost
 		var processing: bool = is_processor(n.kind)
 		var experimental: bool = false
 		var eligible: bool = false
+		if processing and n.isolated:
+			n.action = 0
 		if processing and not n.isolated:
 			var signal_target: int = _queue_tasks(n, child_counts[id])
 			action = 0 if n.infection == 3 and tick % 2 == 0 else _choose_action(n, remaining, power_adaptive)
@@ -1230,21 +1263,24 @@ func _power_advance(limit: int) -> bool:
 			remaining -= 0.25
 			used += 0.25
 			mined = true
-		if power_prospect and not n.isolated and tick % 5 == 0 and remaining >= PROSPECT_ENERGY and (stock[0] <= 8 or stock[1] <= 3 or stock[2] <= 2):
-			var extended: bool = n.kind == "extractor" and remaining >= EXTRACTOR_ENERGY
-			if _prospect(n,extended):
+		# Optional exploration must leave a minimum link budget for
+		# already installed downstream loads. Local mining stays unchanged.
+		var prospect_budget: float = remaining-float(child_counts[id])*GROWTH_MIN_LINK/LINK_EFFICIENCY
+		if power_prospect and not n.isolated and tick % 5 == 0 and prospect_budget >= PROSPECT_ENERGY and _needs_basic_materials():
+			var extended: bool = n.kind == "extractor" and prospect_budget >= EXTRACTOR_ENERGY
+			if _prospect(n,extended,true):
 				mined = true
 				var prospect_cost: float = EXTRACTOR_ENERGY if extended else PROSPECT_ENERGY
 				remaining -= prospect_cost
 				used += prospect_cost
-			elif extended and stock[0] <= REPAIR_COPPER and remaining >= SURVEY_ENERGY and tick % 15 == 0 and _survey_copper(n):
+			elif extended and stock[0] <= REPAIR_COPPER+GROWTH_RESERVE[growth_mode] and prospect_budget >= SURVEY_ENERGY and tick % 15 == 0 and _survey_copper(n):
 				remaining -= SURVEY_ENERGY
 				used += SURVEY_ENERGY
 				mined = true
-		if not emergency_survey_done and emergency_candidates.has(id) and not n.isolated and n.infection == 0 and stock[0] <= COPPER_PRESSURE:
+		if not emergency_survey_done and emergency_candidates.has(id) and not n.isolated and n.infection == 0 and stock[0] <= copper_target():
 			var wide: bool = copper_drought >= LONG_SCARCITY
 			var survey_cost: float = LONG_SURVEY_ENERGY if wide else SURVEY_ENERGY
-			var link_reserve: float = float(child_counts[id])*GROWTH_MIN_LINK/LINK_EFFICIENCY if wide else 0.0
+			var link_reserve: float = float(child_counts[id])*GROWTH_MIN_LINK/LINK_EFFICIENCY
 			if remaining >= survey_cost+link_reserve and _survey_copper(n,n.kind == "extractor",LONG_SURVEY_RADIUS if wide else SURVEY_RADIUS):
 				remaining -= survey_cost
 				used += survey_cost
@@ -1254,9 +1290,6 @@ func _power_advance(limit: int) -> bool:
 		var service_cost: float = _service(n,remaining)
 		remaining -= service_cost
 		used += service_cost
-		var build_cost: float = 0.0 if n.isolated else _construction_energy(id,remaining)
-		remaining -= build_cost
-		used += build_cost
 		if sharing_enabled and processing:
 			var share_cost: float = _share_experience(n,remaining)
 			remaining -= share_cost
@@ -1534,7 +1567,7 @@ func step(allow_growth: bool = true, defense: bool = true) -> void:
 # unbounded scan of the map. The actual extraction must pay power later.
 func _emergency_candidates() -> Dictionary:
 	var result: Dictionary = {}
-	if copper_drought < SCARCITY_WAIT or stock[0] > COPPER_PRESSURE or tick % EMERGENCY_SURVEY_INTERVAL != 0:
+	if copper_drought < SCARCITY_WAIT or stock[0] > copper_target() or tick % EMERGENCY_SURVEY_INTERVAL != 0:
 		return result
 	var wide: bool = copper_drought >= LONG_SCARCITY
 	var required: float = LONG_SURVEY_ENERGY if wide else SURVEY_ENERGY
@@ -1572,7 +1605,7 @@ func _finish_step(allow_growth: bool) -> void:
 	if allow_growth:
 		# A brief recovery does not erase a persistent shortage. Count
 		# pressure up on low stock, down otherwise; bound it by elapsed time.
-		copper_drought = copper_drought+1 if stock[0] <= COPPER_PRESSURE else maxi(0,copper_drought-1)
+		copper_drought = copper_drought+1 if stock[0] <= copper_target() else maxi(0,copper_drought-1)
 		if growth_mode != 3:
 			if copper_drought >= SCARCITY_WAIT and stock[0] <= REPAIR_COPPER and tick % SCARCITY_WAIT == 0:
 				_reclaim_dormant_leaf()
@@ -1621,6 +1654,28 @@ func _growth_supply(parent: Dictionary) -> float:
 	var share: float = growth_outgoing[id]/float(links)
 	return minf(share,REGULATOR_LIMIT)*REGULATOR_EFFICIENCY if parent.kind == "regulator" else share*LINK_EFFICIENCY
 
+func _has_live_child_kind(id: int, kind: String) -> bool:
+	for direction in DIRECTIONS:
+		var child: int = occupied.get(nodes[id].pos+direction,-1)
+		if child >= 0 and nodes[child].parent == id and nodes[child].kind == kind and nodes[child].health > 0.0:
+			return true
+	for job in jobs:
+		if job.mode == "place" and job.worker == id and job.kind == kind:
+			return true
+	return false
+
+func _minimum_growth_supply(kind: String) -> float:
+	# Maintenance plus one viable operation; generation can bootstrap.
+	match kind:
+		"generator": return 0.0
+		"collector": return GROWTH_MIN_LINK
+		"processor": return 0.15+ACTION_COST[1]
+		"processor_mk2": return 0.15+MK2_COST
+		"cooler": return 0.65
+		"extractor": return 0.15+EXTRACTOR_ENERGY
+		"security": return 0.15+SECURITY_ENERGY
+	return GROWTH_MIN_LINK
+
 func _growth_candidate(parent: Dictionary, pos: Vector2i) -> Dictionary:
 	if parent.retired or parent.isolated or parent.health <= 0.0 or parent.infection != 0 or occupied.has(pos) or _reserved_position(pos):
 		return {}
@@ -1642,29 +1697,33 @@ func _growth_candidate(parent: Dictionary, pos: Vector2i) -> Dictionary:
 		choices = ["generator"]
 		reason = "independent frontier power"
 	elif parent.heat > 42.0:
-		choices = ["cooler","resistor"]
+		# A resistor dissipates its own power, not the parent's heat.
+		# Avoid stacking cooling hardware blindly or choosing a fake fix.
+		if supply < 0.65 or _has_live_child_kind(parent.id,"cooler"):
+			return {}
+		choices = ["cooler"]
 		reason = "thermal support"
 	elif outbreak.started >= 0 and supply >= 0.8 and _can_build("security") and rng.randf() < 0.20:
 		choices = ["security"]
 		reason = "defensive support"
-	elif stock[0] <= COPPER_PRESSURE and supply >= 1.0 and (copper_site or rng.randf() < 0.55):
-		choices = ["extractor","collector","resistor"]
+	elif stock[0] <= copper_target() and supply >= 1.0 and (copper_site or rng.randf() < 0.55):
+		choices = ["extractor","collector"]
 		reason = "copper shortage"
 	elif supply < 2.5:
-		choices = ["collector","resistor"]
+		choices = ["collector","processor"]
 		reason = "limited frontier supply"
 	else:
 		var processor: String = "processor_mk2" if blueprint_unlocked("processor_mk2") else "processor"
-		choices = ["collector",processor,"processor","capacitor"] if rng.randf() < 0.25 else [processor,"processor","collector","capacitor"]
+		choices = ["collector",processor,"processor"] if rng.randf() < 0.15 else [processor,"processor","collector"]
 	# Respect actual recipe affordability and protected emergency reserve.
 	for kind in choices:
-		if not _can_autobuild(kind):
+		if not _can_autobuild(kind) or supply < _minimum_growth_supply(kind):
 			continue
 		var score: float = minf(supply,6.0)*0.6 + parent.health/100.0
 		if parent.signal_ok+parent.signal_failed >= SIGNAL_SCORE_SAMPLES:
 			score -= 1.5*(1.0-signal_reliability(parent))
-		score += 2.0 if copper_site and stock[0] <= COPPER_PRESSURE else 0.0
-		score += 1.25 if kind == "extractor" and stock[0] <= COPPER_PRESSURE else 0.0
+		score += 2.0 if copper_site and stock[0] <= copper_target() else 0.0
+		score += 1.25 if kind == "extractor" and stock[0] <= copper_target() else 0.0
 		score += 1.0 if kind == "cooler" or kind == "generator" else 0.0
 		score += 0.25 if known.is_empty() else 0.0
 		score -= 0.5 if not known.is_empty() and known[1] == 0 else 0.0

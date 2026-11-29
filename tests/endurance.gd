@@ -21,7 +21,7 @@ func _run() -> void:
 			quit(1)
 			return
 		if (i+1)%1000 == 0:
-			print("Endurance tick=",sim.tick," active=",sim.occupied.size()," historical=",sim.nodes.size()," bits=",sim.bits," target=",sim.treasury_target()," withheld=",sim.withheld_bits," services=",sim.service_total," copper=",sim.stock[0]," pressure=",sim.copper_drought," mapped=",sim.diagnostic_surveys," signal_ok=",sim.signals_ok," signal_failed=",sim.signals_failed," frontier=",sim.growth_decision," deployment_trials=",sim.growth_trials.size()," deployment_experience=",sim.growth_experience," surveys=",sim.emergency_surveys," reclaimed=",sim.reclaimed_leaves," elapsed_us=",Time.get_ticks_usec()-start)
+			print("Endurance tick=",sim.tick," active=",sim.occupied.size()," historical=",sim.nodes.size()," bits=",sim.bits," target=",sim.treasury_target()," withheld=",sim.withheld_bits," services=",sim.service_total," copper=",sim.stock[0]," copper_target=",sim.copper_target()," pressure=",sim.copper_drought," mapped=",sim.diagnostic_surveys," signal_ok=",sim.signals_ok," signal_failed=",sim.signals_failed," frontier=",sim.growth_decision," deployment_trials=",sim.growth_trials.size()," deployment_experience=",sim.growth_experience," surveys=",sim.emergency_surveys," reclaimed=",sim.reclaimed_leaves," elapsed_us=",Time.get_ticks_usec()-start)
 			var copy = Model.new(0)
 			if not copy.restore(sim.snapshot()) or copy.snapshot() != sim.snapshot():
 				push_error("Endurance snapshot mismatch at %d" % sim.tick)

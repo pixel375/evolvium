@@ -1057,6 +1057,7 @@ func _initialize() -> void:
 	bad_economy.withheld_bits = bad_economy.work+1
 	check(not restored.restore(bad_economy),"Reject impossible withheld work count")
 	var pressure = Model.new(23)
+	pressure.growth_mode = 1
 	pressure.tick = 1
 	pressure.stock[0] = 5
 	pressure._finish_step(true)
@@ -1335,6 +1336,43 @@ func _initialize() -> void:
 			policy_world.step()
 		check(restored.restore(policy_world.snapshot()),"Growth policy outcome validates")
 		print("Growth mode comparison ",Model.GROWTH_MODES[mode],": nodes=",policy_world.occupied.size()," work=",policy_world.work_total," Cu=",policy_world.stock[0]," Bits=",policy_world.bits)
+	# Reserves and recovery must agree: Conserve must not get stuck
+	# above the old threshold with insufficient spendable copper.
+	var balance = Model.new(731)
+	balance.growth_mode = 2
+	balance.stock = [14,40,40,0,0,0,0]
+	check(balance.copper_target() == 20 and balance._needs_basic_materials(),"Conserve recovers above the old threshold")
+	check(not balance._can_autobuild("processor"),"Conserve still protects player reserve")
+	for direction in Model.DIRECTIONS:
+		balance.deposits[direction] = [1,2]
+	balance.deposits[Vector2i.LEFT] = [0,2]
+	var balance_before: int = balance.stock[0]
+	check(balance._prospect(balance.nodes[0],false,true) and balance.stock[0] == balance_before+1,"Demand prospect selects needed copper despite plentiful alternatives")
+	check(balance._prospect(balance.nodes[0],false,true) and not balance._prospect(balance.nodes[0],false,true),"Do not mine plentiful silicon when needed vein exhausted")
+	balance.tick = 1
+	balance._finish_step(true)
+	check(balance.copper_drought == 1,"Policy-aware pressure accumulates")
+	# The scarce worker can complete a paid order even when there is
+	# also enough queued computation to consume that power.
+	var priority = Model.new(732)
+	priority._add(Vector2i.RIGHT,0,"processor")
+	priority.inventory["processor"] = 1
+	check(priority.queue_install("processor",1,false,Vector2i(2,0)),"Priority install fixture")
+	priority.nodes[1].tasks = [0,6]
+	check(is_equal_approx(priority._construction_energy(1,0.5),Model.BUILD_ENERGY) and priority.jobs[0].done == 1,"Paid construction can use a marginal power budget")
+	check(priority.cancel_job(0),"Priority fixture cleanup")
+	# Correctly identify inadequate supplies and avoid fake cooling.
+	var thermal = Model.new(733)
+	thermal.growth_mode = 1
+	thermal.stock = [40,40,40,40,40,40,40]
+	thermal.growth_outgoing.resize(1)
+	thermal.growth_outgoing[0] = 5.0
+	thermal.nodes[0].heat = 43.0
+	var cooler_plan: Dictionary = thermal._growth_candidate(thermal.nodes[0],Vector2i.RIGHT)
+	check(not cooler_plan.is_empty() and cooler_plan.kind == "cooler","Hot parent selects actual cooling")
+	thermal._add(Vector2i.LEFT,0,"cooler")
+	check(thermal._growth_candidate(thermal.nodes[0],Vector2i.RIGHT).is_empty(),"Avoid redundant autonomous cooler")
+	check(thermal._minimum_growth_supply("processor") > Model.GROWTH_MIN_LINK and thermal._minimum_growth_supply("extractor") > Model.GROWTH_MIN_LINK,"Functional supply requirements exceed bare connection")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")
