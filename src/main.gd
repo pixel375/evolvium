@@ -102,6 +102,9 @@ func _refresh() -> void:
 		var n: Dictionary = model.nodes[selected]
 		inspect.text = "#%d %s | Health %.0f%% | Heat %.1f | Supply %.2f\nAge %d ticks | Work %d | Charge %.1f" % [
 			n.id,n.kind,n.health,n.heat,n.energy,model.tick-n.born,n.work,n.charge]
+		if n.kind == "processor" or n.kind == "core":
+			inspect.text += "\nTasks: %d diagnostic / %d signal pending | %s" % [n.tasks[0],n.tasks[1],Model.ACTION_NAMES[n.action]]
+			inspect.text += "\nCompleted: %d diagnostic / %d signal" % [n.completed[0],n.completed[1]]
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:

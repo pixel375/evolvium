@@ -18,6 +18,11 @@ func _initialize() -> void:
 	check(a.nodes.size() > 5, "Growth should occur")
 	check(a.nodes[0].health == 100.0, "Starter core should be thermally stable")
 	check(a.stock[0] >= Model.REPAIR_COPPER, "Growth preserves copper reserve")
+	var trial_count: int = 0
+	for n in a.nodes:
+		for trial in n.trials:
+			trial_count += trial
+	check(trial_count > 0, "Local policies receive measured feedback")
 	check(a.snapshot() == b.snapshot(), "Same seed should replay")
 	check(a.bits >= 0, "Bits nonnegative")
 	for amount in a.stock:
@@ -70,6 +75,33 @@ func _initialize() -> void:
 	check(grid.nodes[1].energy == 0.0 or grid.nodes[1].health > 0.0, "Failed node has no supply")
 	var restored = Model.new(0)
 	check(restored.restore(grid.snapshot()), "Collector snapshot validates")
+	var legacy = grid.snapshot()
+	legacy.version = 1
+	for n in legacy.nodes:
+		for field in ["tasks","completed","policy","trials","action"]:
+			n.erase(field)
+	check(restored.restore(legacy), "Legacy v1 save migrates")
+	check(restored.snapshot().version == 2 and restored.work_total == grid.work_total, "Migration preserves work and upgrades schema")
+	var worker = Model.new(3)
+	worker._add(Vector2i.RIGHT, 0, "processor")
+	var unit: Dictionary = worker.nodes[1]
+	var initial_bits: int = worker.bits
+	check(worker._complete_tasks(unit,2) == 0 and worker.bits == initial_bits, "No reward without queued work")
+	unit.tasks = [1,1]
+	check(worker._complete_tasks(unit,2) == 2 and worker.bits == initial_bits+2, "Only completed jobs earn Bits")
+	check(worker._complete_tasks(unit,2) == 0, "Jobs cannot be paid twice")
+	# Controlled hot/cool feedback fixture verifies learning values react to outcomes.
+	unit.heat = 39.0
+	for i in range(30):
+		worker._learn(unit,3,1,1,0.7,39.0)
+		unit.heat = 50.0
+		worker._learn(unit,3,2,2,1.6,39.0)
+		unit.heat = 39.0
+	check(unit.policy[4] > unit.policy[5], "Hot policy prefers measured cooler outcome")
+	check(unit.trials[4] == 30 and unit.trials[5] == 30, "Feedback sample counts retained")
+	var invalid = worker.snapshot()
+	invalid.nodes[1].policy = []
+	check(not restored.restore(invalid), "Reject malformed policy state")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(path + ".bak"))
 	print("Evolvium model tests: ", "PASS" if failures == 0 else "FAIL", " (",failures," failures)")

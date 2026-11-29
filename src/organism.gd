@@ -1,7 +1,11 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 1
+const VERSION = 2
+const TASK_CAP = 6
+const ACTION_COST = [0.0, 0.7, 1.6]
+const ACTION_CAPACITY = [0, 1, 2]
+const ACTION_NAMES = ["idle", "efficient", "burst"]
 const DIRECTIONS = [Vector2i(1,0), Vector2i(0,1), Vector2i(-1,0), Vector2i(0,-1)]
 const COST = {"processor": [18, 4, 3, 1], "capacitor": [12, 3, 1, 2], "resistor": [8, 2, 1, 0], "collector": [24, 3, 2, 3]}
 const REPAIR_BITS = 12
@@ -34,7 +38,9 @@ func _init(world_seed: int = 42) -> void:
 func _add(pos: Vector2i, parent: int, kind: String) -> void:
 	var id: int = nodes.size()
 	nodes.append({"id": id, "pos": pos, "parent": parent, "kind": kind, "health": 100.0,
-		"heat": 20.0, "energy": 0.0, "born": tick, "work": 0, "charge": 0.0})
+		"heat": 20.0, "energy": 0.0, "born": tick, "work": 0, "charge": 0.0,
+		"tasks": [0, 0], "completed": [0, 0], "policy": [0.0,0.0,0.0,0.0,0.0,0.0],
+		"trials": [0,0,0,0,0,0], "action": 1})
 	occupied[pos] = id
 	radius = maxf(radius, Vector2(pos).length())
 
@@ -71,6 +77,57 @@ func _mine(pos: Vector2i) -> void:
 		deposit[1] -= 1
 		stock[deposit[0]] += 1
 
+# Each processing chip learns an action value for cool and hot contexts.
+# Task queues model diagnostic and signal verification demand; this is not
+# arbitrary host CPU work, and no work reward is paid without a queued task.
+func _choose_action(n: Dictionary, remaining: float) -> int:
+	var context: int = 3 if n.heat >= 38.0 else 0
+	var feasible: Array[int] = [0]
+	var demand: int = n.tasks[0] + n.tasks[1]
+	for action in [1,2]:
+		if remaining >= ACTION_COST[action] and demand >= ACTION_CAPACITY[action]:
+			feasible.append(action)
+	if n.kind == "core":
+		return 1 if feasible.has(1) else 0
+	if rng.randf() < 0.12:
+		return feasible[rng.randi_range(0, feasible.size()-1)]
+	var best: int = 1 if feasible.has(1) else 0
+	for action in feasible:
+		if n.policy[context+action] > n.policy[context+best]:
+			best = action
+	return best
+
+func _learn(n: Dictionary, context: int, action: int, completed: int, cost: float, before_heat: float) -> void:
+	if n.kind == "core":
+		return
+	# Local reward balances completed tasks, energy and thermal stress.
+	var penalty: float = maxf(0.0, n.heat - 38.0) * (0.12 if context == 3 else 0.06)
+	var reward: float = float(completed) - cost * 0.4 - penalty - maxf(0.0,n.heat-before_heat)*0.15
+	var index: int = context + action
+	n.trials[index] += 1
+	n.policy[index] = lerpf(n.policy[index], reward, 0.15)
+
+func _queue_tasks(n: Dictionary, live_children: int) -> void:
+	# Periodic diagnostics and local signal checking are distinct, bounded jobs.
+	if (tick + int(n.id)) % 3 == 0:
+		n.tasks[0] = mini(TASK_CAP, n.tasks[0] + 1)
+	if live_children > 0 or n.parent >= 0:
+		n.tasks[1] = mini(TASK_CAP, n.tasks[1] + 1)
+
+func _complete_tasks(n: Dictionary, capacity: int) -> int:
+	var done: int = 0
+	for i in range(capacity):
+		var kind: int = 0 if n.tasks[0] > 0 else 1
+		if n.tasks[kind] <= 0:
+			break
+		n.tasks[kind] -= 1
+		n.completed[kind] += 1
+		done += 1
+	n.work += done
+	work_total += done
+	bits += done
+	return done
+
 func _power_tick() -> void:
 	var incoming: Array[float] = []
 	incoming.resize(nodes.size())
@@ -101,6 +158,11 @@ func _power_tick() -> void:
 			# Abstract environmental energy harvest; requires an upstream signal.
 			generated = COLLECTOR_POWER
 		power.generated += generated
+		var before_heat: float = n.heat
+		var context: int = 3 if before_heat >= 38.0 else 0
+		var action: int = 0
+		var completed: int = 0
+		var work_cost: float = 0.0
 		var remaining: float = supplied + generated
 		n.energy = remaining
 		var used: float = minf(remaining, 0.15)
@@ -118,13 +180,15 @@ func _power_tick() -> void:
 				var released: float = minf(n.charge, 2.0 - remaining)
 				n.charge -= released
 				remaining += released
-		# One completed, energy-paid work unit produces one Bit.
-		if (n.kind == "processor" or n.kind == "core") and remaining >= 1.0:
-			remaining -= 1.0
-			used += 1.0
-			n.work += 1
-			work_total += 1
-			bits += 1
+		var processing: bool = n.kind == "processor" or n.kind == "core"
+		if processing:
+			_queue_tasks(n, children[id].size())
+			action = _choose_action(n, remaining)
+			n.action = action
+			work_cost = ACTION_COST[action]
+			remaining -= work_cost
+			used += work_cost
+			completed = _complete_tasks(n, ACTION_CAPACITY[action])
 		# Every powered component can access its local deposit in this prototype.
 		if tick % 3 == 0 and remaining >= 0.25:
 			remaining -= 0.25
@@ -141,7 +205,10 @@ func _power_tick() -> void:
 		power.used += used
 		power.lost += loss + link_loss
 		# Heat is driven by local consumption, transmission loss and generation.
-		n.heat = 20.0 + (n.heat - 20.0) * 0.86 + used * 0.8 + (loss + link_loss) * 1.2 + generated * 0.12
+		var retention: float = 0.70 if id == 0 else 0.86
+		n.heat = 20.0 + (n.heat - 20.0) * retention + used * 0.8 + (loss + link_loss) * 1.2 + generated * 0.12
+		if processing:
+			_learn(n, context, action, completed, work_cost, before_heat)
 		if n.heat > 48.0:
 			n.health = maxf(0.0, n.health - (n.heat - 48.0) * 0.08)
 			if n.health == 0.0:
@@ -198,9 +265,10 @@ func snapshot() -> Dictionary:
 		"events": events.duplicate(), "work": work_total, "repairs": repairs}
 
 func restore(data: Dictionary) -> bool:
-	if data.get("version") != VERSION or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var legacy: bool = data.get("version") == 1
+	if (not legacy and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
-	var incoming: Array = data.nodes
+	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != 3:
 		return false
 	for key in ["seed","rng","tick","bits","work","repairs"]:
@@ -234,6 +302,26 @@ func restore(data: Dictionary) -> bool:
 			if not n.get(key) is float or not is_finite(n[key]) or n[key] < 0.0:
 				return false
 		if n.health > 100.0 or not n.get("work") is int or not n.get("born") is int:
+			return false
+		if n.work < 0 or n.born < 0 or n.born > data.tick:
+			return false
+		if legacy:
+			n.tasks = [0,0]
+			# Preserve historical work as legacy signal jobs, no retroactive rewards.
+			n.completed = [0,n.work]
+			n.policy = [0.0,0.0,0.0,0.0,0.0,0.0]
+			n.trials = [0,0,0,0,0,0]
+			n.action = 1
+		for field in ["tasks","completed","policy","trials"]:
+			if not n.get(field) is Array or n[field].size() != (2 if field in ["tasks","completed"] else 6):
+				return false
+			for value in n[field]:
+				if field == "policy":
+					if not value is float or not is_finite(value):
+						return false
+				elif not value is int or value < 0 or (field == "tasks" and value > TASK_CAP):
+					return false
+		if n.completed[0] + n.completed[1] != n.work or not n.get("action") is int or n.action < 0 or n.action > 2:
 			return false
 		index[n.pos] = i
 		bound = maxf(bound, Vector2(n.pos).length())
