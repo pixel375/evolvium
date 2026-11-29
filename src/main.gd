@@ -22,6 +22,7 @@ var blueprint_picker: OptionButton
 var inventory_label: Label
 var queue_label: Label
 var craft_button: Button
+var supply_button: Button
 var place_button: Button
 var replace_button: Button
 var cancel_button: Button
@@ -126,6 +127,7 @@ func _ready() -> void:
 		blueprint_picker.set_item_metadata(blueprint_picker.item_count-1,kind)
 	fab_row.add_child(blueprint_picker)
 	craft_button = _button(fab_row,"Fabricate",func(): _fabrication_request("fabricate"))
+	supply_button = _button(fab_row,"Supply hub",_supply_hub)
 	place_button = _button(fab_row,"Place nearby",func(): _fabrication_request("place"))
 	replace_button = _button(fab_row,"Replace",func(): _fabrication_request("replace"))
 	inventory_label = Label.new()
@@ -164,6 +166,7 @@ func _toggle_catalog() -> void:
 		return
 	discovery_panel.visible = not discovery_panel.visible
 	history_panel.hide()
+	hud.text += "\nSupply hubs %d | Materials delivered %d" % [model.hub_stock.size(),model.delivered_total]
 	if discovery_panel.visible:
 		_refresh_catalog()
 
@@ -224,11 +227,19 @@ func _cancel_job() -> void:
 	if _at_boundary():
 		model.cancel_job(0)
 
+func _supply_hub() -> void:
+	if not _at_boundary():
+		return
+	var kind: String = blueprint_picker.get_item_metadata(blueprint_picker.selected)
+	var ok: bool = model.queue_supply(kind,selected)
+	status.text = "Recipe materials in transit" if ok else "Select a supply hub; check stock, capacity and queue"
+
 func _fabrication_request(mode: String) -> void:
 	if not _at_boundary():
 		return
 	var kind: String = blueprint_picker.get_item_metadata(blueprint_picker.selected)
-	var ok: bool = model.queue_fabrication(kind) if mode == "fabricate" else model.queue_install(kind,selected,mode == "replace")
+	var worker: int = selected if model.hub_stock.has(selected) else 0
+	var ok: bool = model.queue_fabrication(kind,worker) if mode == "fabricate" else model.queue_install(kind,selected,mode == "replace")
 	status.text = "Job queued" if ok else "Cannot queue: check resources, blueprint, selection and compatibility"
 
 func _inject() -> void:
@@ -396,8 +407,10 @@ func _refresh() -> void:
 	queue_label.text = "Construction queue: empty"
 	if not model.jobs.is_empty():
 		var job: Dictionary = model.jobs[0]
-		queue_label.text = "Queue %d/%d | %s %s: %d/%d work" % [model.jobs.size(),Model.MAX_JOBS,job.mode,job.kind,job.done,job.total]
+		queue_label.text = "Queue %d/%d | #%d %s %s: %d/%d" % [model.jobs.size(),Model.MAX_JOBS,job.worker,job.mode,job.kind,job.done,job.total]
+	craft_button.text = "Fabricate here" if model.hub_stock.has(selected) else "Fabricate at core"
 	craft_button.disabled = not model.blueprint_unlocked(chosen) or model.jobs.size() >= Model.MAX_JOBS
+	supply_button.disabled = not model._live_hub(selected) or not model.blueprint_unlocked(chosen) or model.jobs.size() >= Model.MAX_JOBS
 	place_button.disabled = selected < 0 or model.inventory.get(chosen,0) <= 0
 	replace_button.disabled = selected <= 0 or model.inventory.get(chosen,0) <= 0
 	cancel_button.disabled = model.jobs.is_empty()
@@ -408,6 +421,11 @@ func _refresh() -> void:
 		inspect.text = "#%d %s | Health %.0f%% | Heat %.1f | Supply %.2f\nAge %d ticks | Work %d | Charge %.1f" % [
 			n.id,n.kind,n.health,n.heat,n.energy,model.tick-n.born,n.work,n.charge]
 		inspect.text += "\n%s%s | Immune memory P:%d T:%d S:%d" % [Model.INFECTION_NAMES[n.infection]," / quarantined" if n.isolated else "",n.immunity[0],n.immunity[1],n.immunity[2]]
+		if model.hub_stock.has(n.id):
+			var local: PackedStringArray = []
+			for i in range(Model.MATERIALS.size()):
+				local.append("%s:%d" % [Model.SYMBOLS[i],model.hub_stock[n.id][i]])
+			inspect.text += "\nHub %d/%d committed | %s" % [model.hub_committed(n.id),Model.HUB_CAPACITY," ".join(local)]
 		if n.kind == "security":
 			inspect.text += "\nSecurity monitoring: %s" % ("active" if n.security_active else "inactive")
 		if n.isolated:
@@ -493,6 +511,7 @@ func _draw() -> void:
 			"cooler": color = Color("#82e5ff")
 			"security": color = Color("#63d7a0")
 			"extractor": color = Color("#db9c5f")
+			"hub": color = Color("#e4b5ff")
 		match overlay:
 			1: color = Color("#36b7ec").lerp(Color("#ff5539"),clampf((n.heat-20.0)/35.0,0.0,1.0))
 			2: color = Color("#263741").lerp(Color("#ffe58c"),clampf(n.energy/12.0,0.0,1.0))
