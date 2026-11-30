@@ -1704,7 +1704,12 @@ func _initialize() -> void:
 	for component in demand_wave.nodes:
 		component.energy = 8.0
 	demand_wave.nodes[3].neural = [0.0,1.0,0.0]
-	demand_wave._neural_deliver(demand_wave.nodes[3],demand_wave.nodes[1])
+	# Model a completed paid communication task, including its
+	# acknowledgement counters, before taking a valid save snapshot.
+	demand_wave.nodes[3].completed[1] = 1
+	demand_wave.nodes[3].work = 1
+	demand_wave.work_total = 1
+	demand_wave._resolve_signal(Vector2i(3,1))
 	for pulse_sample in range(Model.NEURAL_RELAY_INTERVAL):
 		demand_wave._neural_integrate(demand_wave.nodes[1])
 	check(demand_wave.nodes[1].neural[1] > 0.05 and demand_wave.nodes[1].neural[1] < 1.0,"Demand wave survives one relay window without amplification")
@@ -1713,7 +1718,11 @@ func _initialize() -> void:
 	demand_wave.nodes[2].neural = [0.0,0.0,0.0]
 	demand_wave.nodes[2].neural_pressure = 0.0
 	var wave_control = Model.new(0)
-	check(wave_control.restore(demand_wave.snapshot()),"Demand allocation control starts at same snapshot")
+	var demand_restored: bool = wave_control.restore(demand_wave.snapshot())
+	check(demand_restored,"Demand allocation control starts at same snapshot")
+	if not demand_restored:
+		quit(1)
+		return
 	wave_control.set_neural_enabled(false)
 	demand_wave.step(false)
 	wave_control.step(false)
@@ -1743,16 +1752,28 @@ func _initialize() -> void:
 	route_world.nodes[3].neural_activity = 0.0
 	route_world.growth_outgoing.resize(4)
 	route_world.growth_outgoing[2] = 10.0
-	check(route_world._start_route_trial(3,2),"Route baseline starts for clean leaf")
+	var route_started_ok: bool = route_world._start_route_trial(3,2)
+	check(route_started_ok,"Route baseline starts for clean leaf")
+	if not route_started_ok:
+		quit(1)
+		return
 	var route_copy = Model.new(0)
 	check(route_copy.restore(route_world.snapshot()) and route_copy.snapshot() == route_world.snapshot(),"Baseline trial restores exactly")
 	var route_stock: int = route_world.stock[0]
 	for route_sample in range(Model.ROUTE_WINDOW):
 		route_world.tick += 1
 		route_world._adapt_power_routes(true)
-	check(route_world.nodes[3].parent == 2 and route_world.stock[0] == route_stock-Model.REROUTE_COPPER and route_world.route_trial.phase == 1,"Alternative physical route pays once")
+	var route_switched: bool = route_world.nodes[3].parent == 2 and route_world.stock[0] == route_stock-Model.REROUTE_COPPER and route_world.route_trial.get("phase",-1) == 1
+	check(route_switched,"Alternative physical route pays once")
+	if not route_switched:
+		quit(1)
+		return
 	check(not route_world.can_dismantle(1),"Old trace anchor protected during trial")
-	check(route_copy.restore(route_world.snapshot()),"Active physical trial restores")
+	var route_restored: bool = route_copy.restore(route_world.snapshot())
+	check(route_restored,"Active physical trial restores")
+	if not route_restored:
+		quit(1)
+		return
 	route_world.nodes[3].energy = 5.0
 	route_world.nodes[3].neural_activity = 1.0
 	for route_sample in range(Model.ROUTE_WINDOW):
