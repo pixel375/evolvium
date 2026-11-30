@@ -2,6 +2,7 @@ extends Node2D
 
 const Model = preload("res://src/organism.gd")
 const Storage = preload("res://src/storage.gd")
+const Monitor = preload("res://src/system_monitor.gd")
 const CELL = 38.0
 const Choice = preload("res://src/inline_choice.gd")
 const DOCK_WIDTH = 340.0
@@ -147,6 +148,17 @@ var copper_meter: ProgressBar
 var copper_caption: Label
 var power_caption: Label
 var step_button: Button
+var monitor_button: Button
+var monitor_auto_button: Button
+var monitor_label: Label
+var monitor_folder_button: Button
+var monitor_auto: bool = false
+var monitor_elapsed: float = 0.0
+var monitor_sample_elapsed: float = 0.0
+var monitor_samples: Array = []
+var monitor_last_tick: int = -1
+var monitor_last_path: String = ""
+var monitor_last_error: String = ""
 var repair_button: Button
 var repair_hint: Label
 var reconnect_button: Button
@@ -337,6 +349,14 @@ func _ready() -> void:
 	demand_power_button = _button(lab,"Power sharing: demand",_toggle_power_distribution)
 	_label(lab).text = "Clone Main before destructive experiments. Select a chip in the circuit first."
 	var data = _page("Data")
+	_section(data,"SYSTEM MONITOR")
+	var monitor_card: VBoxContainer = _card(data)
+	_label(monitor_card).text = "Export the entire circuit and statistics for troubleshooting."
+	monitor_button = _button(monitor_card,"Export full monitor report",_export_monitor.bind(false))
+	monitor_auto_button = _button(monitor_card,"Auto report: off",_toggle_monitor)
+	monitor_folder_button = _button(monitor_card,"Open monitor folder",_open_monitor_folder)
+	monitor_label = _label(monitor_card)
+	monitor_label.text = "JSON reports stay local. Share a report manually."
 	_section(data,"RECENT GROWTH")
 	var history_card: VBoxContainer = _card(data)
 	history_summary = _label(history_card)
@@ -1180,6 +1200,58 @@ func _dismantle() -> void:
 	else:
 		status.text = "Only unreserved leaf components can be dismantled"
 
+func _monitor_runtime() -> Dictionary:
+	return {"slot":["Main","Lab A","Lab B"][active_slot],"paused":paused,"speed_multiplier":speed,"max_mode":max_mode,"measured_ticks_per_second":measured_tps,"last_tick_cpu_ms":last_tick_ms,"draw_cpu_ms":draw_ms,"rendered_items":drawn_items,"frame_budget_us":budget,"fps":Engine.get_frames_per_second(),"viewport":[get_viewport_rect().size.x,get_viewport_rect().size.y],"zoom":camera.zoom.x,"overlay":overlay,"selected_component":selected,"last_completed_power_tick":monitor_last_tick,"godot_version":Engine.get_version_info().get("string","unknown"),"platform":OS.get_name(),"session_seconds":elapsed}
+
+func _sample_monitor() -> void:
+	# Small periodic aggregate, no full-circuit traversal or disk write.
+	if not monitor_samples.is_empty() and monitor_samples.back().tick == model.tick:
+		return
+	monitor_samples.append({"tick":model.tick,"session_seconds":elapsed,"components":model.occupied.size(),"bits":model.bits,"stock":model.stock.duplicate(),"work":model.work_total,"recovery":model.recovery_active,"remote_trips":model.remote_trips,"remote_units":model.remote_units.duplicate(),"signal_ok":model.signals_ok,"signal_failed":model.signals_failed,"ticks_per_second":measured_tps,"tick_cpu_ms":last_tick_ms})
+	if monitor_samples.size() > 120:
+		monitor_samples.pop_front()
+
+func _export_monitor(automatic: bool = false) -> void:
+	if not _at_boundary():
+		return
+	_sample_monitor()
+	var slot_name: String = ["main","lab-a","lab-b"][active_slot]
+	var path: String = Monitor.DIRECTORY+"/evolvium-"+slot_name+("-latest.json" if automatic else "-tick-%d.json" % model.tick)
+	var err: Error = Monitor.write(model,_monitor_runtime(),monitor_samples,path)
+	monitor_elapsed = 0.0
+	if err == OK:
+		monitor_last_path = path
+		monitor_last_error = ""
+		if not automatic:
+			status.text = "Monitor report exported at tick %d" % model.tick
+	else:
+		monitor_last_error = "Report could not be written: error %d" % err
+		status.text = monitor_last_error
+	_refresh_monitor_label()
+
+func _toggle_monitor() -> void:
+	monitor_auto = not monitor_auto
+	monitor_elapsed = 0.0
+	if monitor_auto:
+		_export_monitor(true)
+	_refresh_monitor_label()
+
+func _open_monitor_folder() -> void:
+	var path: String = ProjectSettings.globalize_path(Monitor.DIRECTORY)
+	var err: Error = DirAccess.make_dir_recursive_absolute(path)
+	if err == OK:
+		err = OS.shell_open(path)
+	status.text = "Monitor folder: "+path if err == OK else "Cannot open folder; path: "+path
+
+func _refresh_monitor_label() -> void:
+	monitor_auto_button.text = "Auto report: every 60s" if monitor_auto else "Auto report: off"
+	if not monitor_last_error.is_empty():
+		monitor_label.text = monitor_last_error
+	elif not monitor_last_path.is_empty():
+		monitor_label.text = "Last report: "+monitor_last_path.get_file()+"\nLocal only · use Open monitor folder"
+	else:
+		monitor_label.text = "JSON reports stay local. Share a report manually."
+
 func _save_current() -> Error:
 	if not allow_autosave:
 		return ERR_UNAVAILABLE
@@ -1212,6 +1284,13 @@ func _activate_slot(slot: int, loaded_model) -> void:
 	last_tick_ms = 0.0
 	tick_cpu_us = 0
 	save_requested = false
+	monitor_samples.clear()
+	monitor_last_tick = -1
+	monitor_elapsed = 0.0
+	monitor_sample_elapsed = 0.0
+	monitor_last_path = ""
+	monitor_last_error = ""
+	_refresh_monitor_label()
 	status.text = "Opened %s (paused)" % slot_picker.get_item_text(slot)
 
 func _open_slot() -> void:
@@ -1267,6 +1346,7 @@ func _process(delta: float) -> void:
 		tick_cpu_us += Time.get_ticks_usec()-slice_start
 		if finished:
 			last_tick_ms = float(tick_cpu_us)/1000.0
+			monitor_last_tick = model.tick
 			tick_cpu_us = 0
 			accumulator = maxf(0.0,accumulator-0.2)
 			count += 1
@@ -1297,12 +1377,19 @@ func _process(delta: float) -> void:
 	if controller_cursor:
 		controller_marker.position = _controller_point()-controller_marker.size*0.5
 	autosave += delta
+	monitor_elapsed += delta
+	monitor_sample_elapsed += delta
 	ui_elapsed += delta
 	render_elapsed += delta
 	if not model.step_pending:
 		while not deferred_actions.is_empty():
 			var action: Callable = deferred_actions.pop_front()
 			action.call()
+		if monitor_sample_elapsed >= 5.0:
+			monitor_sample_elapsed = 0.0
+			_sample_monitor()
+		if monitor_auto and monitor_elapsed >= 60.0:
+			_export_monitor(true)
 		if (autosave >= 30.0 or save_requested) and allow_autosave:
 			autosave = 0.0
 			_save()

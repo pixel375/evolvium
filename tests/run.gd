@@ -2,6 +2,7 @@ extends SceneTree
 
 const Model = preload("res://src/organism.gd")
 const Storage = preload("res://src/storage.gd")
+const Monitor = preload("res://src/system_monitor.gd")
 var failures: int = 0
 
 func check(ok: bool, message: String) -> void:
@@ -1469,6 +1470,31 @@ func _initialize() -> void:
 	check(is_zero_approx(no_free_recovery._remote_recovery(0.0)) and no_free_recovery.snapshot() == recovery_before,"No expedition without available power")
 	no_free_recovery.bits = Model.REPAIR_BITS
 	check(is_zero_approx(no_free_recovery._remote_recovery(10.0)) and no_free_recovery.remote_trips == 0,"Expedition protects repair Bits")
+	# Full monitor includes all node/vein/queue records and does not
+	# mutate simulation state, native files or RNG.
+	var monitor_model = Model.new(123)
+	monitor_model._add(Vector2i.RIGHT,0,"processor")
+	monitor_model._add(Vector2i.LEFT,0,"collector")
+	monitor_model.step(false)
+	monitor_model.deposits[Vector2i(-3,7)] = [1,5]
+	monitor_model.deep_deposits[Vector2i(-3,7)] = [4,2]
+	check(monitor_model.queue_fabrication("processor"),"Monitor job fixture")
+	var monitor_before: Dictionary = monitor_model.snapshot()
+	var monitor_path: String = "user://monitor-test/report.json"
+	check(Monitor.write(monitor_model,{"last_completed_power_tick":monitor_model.tick},[{"tick":monitor_model.tick}],monitor_path) == OK,"Monitor JSON written")
+	var monitor_data = JSON.parse_string(FileAccess.get_file_as_string(monitor_path))
+	check(monitor_data is Dictionary and monitor_data.state.nodes.size() == 3 and monitor_data.state.nodes[1].pos == [1,0] and monitor_data.state.nodes[1].parent == 0,"Monitor contains entire topology with coordinates")
+	check(monitor_data.state.deposits["-3,7"] == [1,5] and monitor_data.state.deep_deposits["-3,7"] == [4,2],"Monitor contains all finite veins")
+	check(monitor_data.state.rng == str(monitor_before.rng) and monitor_data.state.jobs.size() == 1 and monitor_data.state.stock == monitor_before.stock,"Monitor preserves exact RNG and full queue/stock")
+	check(monitor_data.summary.population.occupied == 3 and absf(monitor_data.last_completed_power.residual) < 0.00001,"Monitor includes population and energy ledger")
+	check(monitor_data.state.size() == monitor_before.size() and monitor_model.snapshot() == monitor_before,"Monitor complete and non-mutating")
+	check(Monitor.report(monitor_model,{},[]).last_completed_power.is_empty(),"No stale ledger after load")
+	monitor_model.begin_step(false)
+	check(Monitor.write(monitor_model,{},[],monitor_path) == ERR_BUSY and JSON.parse_string(FileAccess.get_file_as_string(monitor_path)) == monitor_data,"Mid-tick export refuses without overwriting completed report")
+	while not monitor_model.advance_step(64):
+		pass
+	check(Monitor.write(monitor_model,{"last_completed_power_tick":monitor_model.tick},[],monitor_path) == OK,"Atomic latest report replacement")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(monitor_path))
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")
