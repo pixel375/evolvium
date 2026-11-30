@@ -1483,9 +1483,20 @@ func _initialize() -> void:
 	var monitor_path: String = "user://monitor-test/report.json"
 	check(Monitor.write(monitor_model,{"last_completed_power_tick":monitor_model.tick},[{"tick":monitor_model.tick}],monitor_path) == OK,"Monitor JSON written")
 	var monitor_data = JSON.parse_string(FileAccess.get_file_as_string(monitor_path))
-	check(monitor_data is Dictionary and monitor_data.state.nodes.size() == 3 and monitor_data.state.nodes[1].pos == [1,0] and monitor_data.state.nodes[1].parent == 0,"Monitor contains entire topology with coordinates")
-	check(monitor_data.state.deposits["-3,7"] == [1,5] and monitor_data.state.deep_deposits["-3,7"] == [4,2],"Monitor contains all finite veins")
-	check(monitor_data.state.rng == str(monitor_before.rng) and monitor_data.state.jobs.size() == 1 and monitor_data.state.stock == monitor_before.stock,"Monitor preserves exact RNG and full queue/stock")
+	# Godot JSON.parse_string represents JSON numbers as floats, even
+	# integer literals. Compare JSON arrays in the parsed JSON domain,
+	# not to native int arrays (Array equality checks element types).
+	check(monitor_data is Dictionary and monitor_data.state.nodes.size() == 3 and monitor_data.state.nodes[1].pos == JSON.parse_string("[1,0]") and monitor_data.state.nodes[1].parent == 0,"Monitor contains entire topology with coordinates")
+	check(monitor_data.state.deposits["-3,7"] == JSON.parse_string("[1,5]") and monitor_data.state.deep_deposits["-3,7"] == JSON.parse_string("[4,2]"),"Monitor contains all finite veins")
+	check(monitor_data.state.rng == str(monitor_before.rng) and monitor_data.state.jobs.size() == 1 and monitor_data.state.stock == JSON.parse_string(JSON.stringify(monitor_before.stock)),"Monitor preserves exact RNG and full queue/stock")
+	check(monitor_data.state.nodes[2].pos == JSON.parse_string("[-1,0]") and monitor_data.state.jobs[0].kind == "processor" and monitor_data.state.jobs[0].total == Model.FABRICATE_TICKS,"Monitor includes negative coordinates and order details")
+	check(monitor_data.state.seed == str(monitor_before.seed) and monitor_data.state.rng is String,"Seed and RNG remain exact decimal strings")
+	check(Monitor.json_value(9223372036854775807) == "9223372036854775807" and Monitor.json_value(-9223372036854775807) == "-9223372036854775807","Monitor preserves integers outside JSON safe range")
+	var expected_monitor_state: Dictionary = monitor_before.duplicate(true)
+	expected_monitor_state.seed = str(monitor_before.seed)
+	expected_monitor_state.rng = str(monitor_before.rng)
+	var normalized_monitor_state = JSON.parse_string(JSON.stringify(Monitor.json_value(expected_monitor_state),"",true,true))
+	check(monitor_data.state == normalized_monitor_state,"Every exported state field survives JSON roundtrip")
 	check(monitor_data.summary.population.occupied == 3 and absf(monitor_data.last_completed_power.residual) < 0.00001,"Monitor includes population and energy ledger")
 	check(monitor_data.state.size() == monitor_before.size() and monitor_model.snapshot() == monitor_before,"Monitor complete and non-mutating")
 	check(Monitor.report(monitor_model,{},[]).last_completed_power.is_empty(),"No stale ledger after load")
