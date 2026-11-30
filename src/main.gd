@@ -1396,8 +1396,9 @@ func _process(delta: float) -> void:
 		if ui_elapsed >= 0.2 or resumed:
 			ui_elapsed = 0.0
 			_refresh()
-		var interval: float = 0.10 if camera.zoom.x < OVERVIEW_ZOOM and overlay == 0 else 1.0/30.0
-		if render_elapsed >= interval or resumed:
+		var large_view: bool = model.occupied.size() >= 800 and camera.zoom.x < 0.6
+		var interval: float = 0.10 if large_view or (camera.zoom.x < OVERVIEW_ZOOM and overlay == 0) else 1.0/30.0
+		if render_elapsed >= interval or (resumed and not large_view):
 			render_elapsed = 0.0
 			queue_redraw()
 
@@ -1415,6 +1416,8 @@ func _refresh() -> void:
 	growth_picker.select(model.growth_mode)
 	growth_mode_hint.text = ["Steady growth · keeps 4 Cu for player builds","Fast growth · repair reserve only","Slow growth · keeps 12 Cu for player builds","No autonomous topology changes; repairs and mining continue"][model.growth_mode]
 	growth_status.text = model.growth_decision
+	if model._mature_reserve() > 0:
+		growth_status.text += "\nProtected automatic reserves: %d Cu / %d Si / %d Al" % [model.automatic_floor(0),model.automatic_floor(1),model.automatic_floor(2)]
 	var shortages: PackedStringArray = []
 	for material in range(3):
 		if model.stock[material] <= model._basic_target(material):
@@ -1601,8 +1604,7 @@ func _draw() -> void:
 	var visible_rect = Rect2(camera.position-half,half*2.0)
 	var start: int = Time.get_ticks_usec()
 	drawn_items = 0
-	var detail: bool = camera.zoom.x > 0.25
-	if camera.zoom.x >= 0.45:
+	if camera.zoom.x >= 0.6:
 		_draw_board_grid(visible_rect)
 	# Expand by a cell so cardinal links entering the view are included.
 	var lo: Vector2i = Vector2i((visible_rect.position/CELL).floor())-Vector2i.ONE
@@ -1612,6 +1614,9 @@ func _draw() -> void:
 		_draw_density(lo,hi)
 		draw_ms = float(Time.get_ticks_usec()-start)/1000.0
 		return
+	var visible_ids = model.spatial.query(lo,hi)
+	# Small on-screen chips do not need multi-pass geometry or animation.
+	var detail: bool = camera.zoom.x >= 0.55 and visible_ids.size() <= 800
 	if overlay == 4:
 		for pos in model.deposit_spatial.positions(lo,hi):
 			if model.occupied.has(pos):
@@ -1641,15 +1646,16 @@ func _draw() -> void:
 			draw_rect(Rect2(marker-Vector2(8,8),Vector2(16.0*ratio,16)),Color("#b58b4b"))
 			if detail:
 				draw_arc(marker,15.0,-PI/2.0,-PI/2.0+TAU*maxf(0.001,ratio),24,Color("#ffcf66"),2.0,true)
-	for id in model.spatial.query(lo,hi):
+	for id in visible_ids:
 		var n: Dictionary = model.nodes[id]
 		var p: Vector2 = Vector2(n.pos)*CELL
 		if n.parent >= 0:
 			var q: Vector2 = Vector2(model.nodes[n.parent].pos)*CELL
 			if visible_rect.has_point(p) or visible_rect.has_point(q):
 				var color = Color("#167b83") if n.energy > 0.5 else Color("#263741")
-				draw_line(q,p,color.darkened(0.5),4.0,true)
-				draw_line(q,p,color,1.8,true)
+				if detail:
+					draw_line(q,p,color.darkened(0.5),4.0,true)
+				draw_line(q,p,color,1.8,detail)
 				if selected == n.id or selected == n.parent:
 					draw_line(q,p,Color("#e1b968"),2.3,true)
 				if detail and n.health > 0.0 and model.nodes[n.parent].health > 0.0:
@@ -1699,7 +1705,7 @@ func _draw() -> void:
 			draw_rect(rect,color.darkened(0.70))
 			draw_rect(rect,color,false,1.4)
 		else:
-			draw_rect(rect,color)
+			draw_rect(rect,color.darkened(0.55) if overlay == 0 and n.health > 0.0 and n.energy < 0.1 else color)
 		if detail and overlay != 0:
 			draw_rect(rect.grow(-3.0),color.darkened(0.50))
 			if camera.zoom.x >= 0.6:

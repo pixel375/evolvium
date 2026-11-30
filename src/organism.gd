@@ -5,6 +5,8 @@ const VERSION = 25
 const RECOVERY_WAIT = 120
 const RECOVERY_INTERVAL = 10
 const RECOVERY_LOAD = 3
+const MATURE_RESERVE_STEP = 128
+const MATURE_RESERVE_MAX = 24
 const RECOVERY_SCAN = 32
 const RECOVERY_SILICON = 8
 const RECOVERY_ALUMINUM = 5
@@ -246,22 +248,30 @@ func _can_build(kind: String) -> bool:
 			return false
 	return true
 
+# Scale automatic spending reserves with the operating circuit,
+# not historical IDs. Manual keeps the original emergency goals.
+func _mature_reserve() -> int:
+	return 0 if growth_mode == 3 else mini(MATURE_RESERVE_MAX,2*int(occupied.size()/MATURE_RESERVE_STEP))
+
+func automatic_floor(material: int) -> int:
+	var reserve: int = _mature_reserve()
+	return [REPAIR_COPPER+GROWTH_RESERVE[growth_mode]+reserve,int(reserve/2),int(reserve/4)][material]
+
 func copper_target() -> int:
-	# Trigger recovery BEFORE the growth reserve blocks affordable
-	# construction. Manual/Expansion retain the ordinary threshold.
-	return COPPER_PRESSURE+GROWTH_RESERVE[growth_mode]
+	return COPPER_PRESSURE+GROWTH_RESERVE[growth_mode]+_mature_reserve()
 
 func _basic_target(material: int) -> int:
-	return [copper_target(),SILICON_PRESSURE,ALUMINUM_PRESSURE][material]
+	return [copper_target(),SILICON_PRESSURE+automatic_floor(1),ALUMINUM_PRESSURE+automatic_floor(2)][material]
 
 func _needs_basic_materials() -> bool:
-	return stock[0] <= copper_target() or stock[1] <= SILICON_PRESSURE or stock[2] <= ALUMINUM_PRESSURE
+	return stock[0] <= _basic_target(0) or stock[1] <= _basic_target(1) or stock[2] <= _basic_target(2)
 
 func recovery_goal(material: int) -> int:
-	return [copper_target()+4,RECOVERY_SILICON,RECOVERY_ALUMINUM][material]
+	var reserve: int = _mature_reserve()
+	return [copper_target()+4+int(reserve/2),RECOVERY_SILICON+automatic_floor(1)+int(reserve/4),RECOVERY_ALUMINUM+automatic_floor(2)][material]
 
 func _critical_shortage() -> bool:
-	return stock[0] <= REPAIR_COPPER+GROWTH_RESERVE[growth_mode] or stock[1] < 3 or stock[2] < 2
+	return stock[0] <= automatic_floor(0) or stock[1] < automatic_floor(1)+3 or stock[2] < automatic_floor(2)+2
 
 func _recovery_ready() -> bool:
 	for material in range(3):
@@ -279,7 +289,7 @@ func _update_recovery() -> void:
 	if _critical_shortage():
 		recovery_wait = mini(RECOVERY_WAIT,recovery_wait+1)
 		# A migrated mature circuit already has measured copper pressure.
-		if recovery_wait >= RECOVERY_WAIT or copper_drought >= LONG_SCARCITY:
+		if recovery_wait >= RECOVERY_WAIT or copper_drought >= LONG_SCARCITY or _mature_reserve() >= 8:
 			recovery_active = true
 			_log("Resource recovery: automatic expansion paused")
 	else:
@@ -349,7 +359,13 @@ func _remote_recovery(available: float) -> float:
 	return energy_cost
 
 func _can_autobuild(kind: String) -> bool:
-	return not recovery_active and growth_mode != 3 and _can_build(kind) and stock[0] >= COST[kind][1]+REPAIR_COPPER+GROWTH_RESERVE[growth_mode]
+	if recovery_active or growth_mode == 3 or not _can_build(kind):
+		return false
+	var cost: Array = COST[kind]
+	for i in range(3):
+		if stock[i] < automatic_floor(i)+cost[i+1]:
+			return false
+	return true
 
 func _pay(kind: String) -> void:
 	var cost: Array = COST[kind]
@@ -728,7 +744,7 @@ func _auto_logistics() -> void:
 			return
 		# Replenish one full recipe, only when a complete recipe is missing
 		# and extra central copper remains beyond the ordinary reserve.
-		if stock[0] >= COST[kind][1]+REPAIR_COPPER+maxi(AUTO_COPPER_BUFFER,GROWTH_RESERVE[growth_mode]) and queue_supply(kind,id):
+		if stock[0] >= COST[kind][1]+maxi(REPAIR_COPPER+AUTO_COPPER_BUFFER,automatic_floor(0)) and stock[1] >= COST[kind][2]+automatic_floor(1) and stock[2] >= COST[kind][3]+automatic_floor(2) and queue_supply(kind,id):
 			auto_orders += 1
 			return
 
@@ -1585,8 +1601,10 @@ func reconnect_selected(id: int, candidate: int) -> bool:
 	_log("Manual reconnection #%d to #%d" % [id,candidate])
 	return true
 
-func try_reroute(id: int) -> bool:
+func try_reroute(id: int, require_headroom: bool = false) -> bool:
 	if id <= 0 or id >= nodes.size() or bits < REPAIR_BITS+REROUTE_BITS or stock[0] < REPAIR_COPPER+REROUTE_COPPER:
+		return false
+	if require_headroom and stock[0] < automatic_floor(0)+REROUTE_COPPER:
 		return false
 	var n: Dictionary = nodes[id]
 	if n.retired or n.health <= 0.0 or n.isolated:
@@ -1605,9 +1623,15 @@ func try_reroute(id: int) -> bool:
 		if candidate < 0 or candidate >= id or candidate == n.parent:
 			continue
 		var p: Dictionary = nodes[candidate]
-		if p.health > 0.0 and not p.isolated and p.infection == 0 and p.energy >= best_energy:
-			best = candidate
-			best_energy = p.energy
+		if p.health > 0.0 and not p.isolated and p.infection == 0:
+			var supply: float = p.energy
+			if require_headroom:
+				supply = _growth_supply(p)
+				if supply < maxf(_minimum_growth_supply(n.kind),n.energy+0.25):
+					continue
+			if supply >= best_energy:
+				best = candidate
+				best_energy = supply
 	if best < 0:
 		return false
 	bits -= REROUTE_BITS
@@ -1779,12 +1803,12 @@ func _finish_step(allow_growth: bool) -> void:
 		_auto_logistics()
 	if allow_growth and not recovery_active and growth_mode != 3 and tick % 12 == 0:
 		for n in nodes:
-			if try_reroute(n.id):
+			if try_reroute(n.id,true):
 				break
 	if tick % HISTORY_INTERVAL == 0:
 		_sample_history()
 	# A repair reserve is protected from autonomous expansion.
-	if tick % 8 == 0 and bits >= REPAIR_BITS and stock[0] >= REPAIR_COPPER and (not recovery_active or stock[0] >= recovery_goal(0)+REPAIR_COPPER):
+	if tick % 8 == 0 and bits >= REPAIR_BITS and stock[0] >= (REPAIR_COPPER if _mature_reserve() == 0 else automatic_floor(0)+REPAIR_COPPER) and (not recovery_active or stock[0] >= recovery_goal(0)+REPAIR_COPPER):
 		for n in nodes:
 			if n.id != 0 and not n.retired and n.health <= 0.0 and nodes[n.parent].health > 0.0 and nodes[n.parent].energy >= 0.1:
 				bits -= REPAIR_BITS
@@ -1842,6 +1866,48 @@ func _minimum_growth_supply(kind: String) -> float:
 		"security": return 0.15+SECURITY_ENERGY
 	return GROWTH_MIN_LINK
 
+# Only known finite, needed deposits justify specialist extraction.
+# Ordinary powered chips can still prospect unknown nearby sites.
+func _growth_resource_site(pos: Vector2i) -> int:
+	var material: int = -1
+	var best_need: float = -INF
+	for direction in [Vector2i.ZERO]+DIRECTIONS+EXTRACTOR_RANGE:
+		var site: Vector2i = pos+direction
+		if occupied.has(site) or _reserved_position(site):
+			continue
+		var vein: Array = deposits.get(site,[])
+		if vein.is_empty() or vein[0] > 2 or vein[1] <= 0 or stock[vein[0]] > _basic_target(vein[0]):
+			continue
+		# A powered existing extractor that can already reach the
+		# deposit makes another specialist unnecessary.
+		var covered: bool = false
+		for nearby in DIRECTIONS+EXTRACTOR_RANGE:
+			var id: int = occupied.get(site+nearby,-1)
+			if id >= 0 and nodes[id].kind == "extractor" and nodes[id].health > 0.0 and not nodes[id].isolated and nodes[id].energy >= _minimum_growth_supply("extractor"):
+				covered = true
+				break
+		if covered:
+			continue
+		var target: int = _basic_target(vein[0])
+		var need: float = float(target-stock[vein[0]])/float(target)+(0.1 if vein[0] == 0 else 0.0)
+		if need > best_need:
+			best_need = need
+			material = vein[0]
+	return material
+
+func _needs_local_defense(parent: Dictionary) -> bool:
+	if parent.kind == "security" or _has_live_child_kind(parent.id,"security"):
+		return false
+	# Security protects itself and its parent only. Build in response
+	# to a live, uncontained threat on a link, not a distant outbreak.
+	for direction in DIRECTIONS:
+		var id: int = occupied.get(parent.pos+direction,-1)
+		if id >= 0:
+			var peer: Dictionary = nodes[id]
+			if peer.health > 0.0 and not peer.isolated and peer.infection > 0 and (peer.parent == parent.id or parent.parent == id):
+				return true
+	return false
+
 func _growth_candidate(parent: Dictionary, pos: Vector2i) -> Dictionary:
 	if parent.retired or parent.isolated or parent.health <= 0.0 or parent.infection != 0 or occupied.has(pos) or _reserved_position(pos):
 		return {}
@@ -1849,7 +1915,8 @@ func _growth_candidate(parent: Dictionary, pos: Vector2i) -> Dictionary:
 	var reason: String = "usable power"
 	var choices: Array = []
 	var known: Array = deposits.get(pos,[])
-	var copper_site: bool = not known.is_empty() and known[0] == 0 and known[1] > 0
+	var resource_material: int = _growth_resource_site(pos) if supply >= _minimum_growth_supply("extractor") and _needs_basic_materials() else -1
+	var copper_site: bool = resource_material == 0
 	if supply < GROWTH_MIN_LINK:
 		# An independent generator only powers its own downstream
 		# frontier. Never add another starving ordinary load.
@@ -1869,18 +1936,25 @@ func _growth_candidate(parent: Dictionary, pos: Vector2i) -> Dictionary:
 			return {}
 		choices = ["cooler"]
 		reason = "thermal support"
-	elif outbreak.started >= 0 and supply >= 0.8 and _can_build("security") and rng.randf() < 0.20:
+	elif outbreak.started >= 0 and supply >= _minimum_growth_supply("security") and _can_autobuild("security") and _needs_local_defense(parent):
 		choices = ["security"]
-		reason = "defensive support"
-	elif stock[0] <= copper_target() and supply >= 1.0 and (copper_site or rng.randf() < 0.55):
-		choices = ["extractor","collector"]
-		reason = "copper shortage"
-	elif supply < 2.5:
-		choices = ["collector","processor"]
-		reason = "limited frontier supply"
+		reason = "local defensive support"
+	elif resource_material >= 0 and _can_autobuild("extractor"):
+		choices = ["extractor"]
+		reason = MATERIALS[resource_material].to_lower()+" shortage"
 	else:
 		var processor: String = "processor_mk2" if blueprint_unlocked("processor_mk2") else "processor"
-		choices = ["collector",processor,"processor"] if rng.randf() < 0.15 else [processor,"processor","collector"]
+		var can_extend_power: bool = not parent.kind in ["collector","generator"] and not _has_live_child_kind(parent.id,"collector")
+		choices = [processor,"processor"]
+		if can_extend_power:
+			if supply < 1.5:
+				choices.push_front("collector")
+				reason = "limited frontier supply"
+			else:
+				choices.append("collector")
+				if rng.randf() < 0.10:
+					choices.push_front("collector")
+					reason = "frontier power support"
 	# Respect actual recipe affordability and protected emergency reserve.
 	for kind in choices:
 		if not _can_autobuild(kind) or supply < _minimum_growth_supply(kind):
@@ -1888,8 +1962,8 @@ func _growth_candidate(parent: Dictionary, pos: Vector2i) -> Dictionary:
 		var score: float = minf(supply,6.0)*0.6 + parent.health/100.0
 		if parent.signal_ok+parent.signal_failed >= SIGNAL_SCORE_SAMPLES:
 			score -= 1.5*(1.0-signal_reliability(parent))
-		score += 2.0 if copper_site and stock[0] <= copper_target() else 0.0
-		score += 1.25 if kind == "extractor" and stock[0] <= copper_target() else 0.0
+		score += 2.0 if kind == "extractor" and resource_material >= 0 else 0.0
+		score += 1.25 if kind == "extractor" and copper_site else 0.0
 		score += 1.0 if kind == "cooler" or kind == "generator" else 0.0
 		score += 0.25 if known.is_empty() else 0.0
 		score -= 0.5 if not known.is_empty() and known[1] == 0 else 0.0
@@ -1966,11 +2040,11 @@ func growth_prior(kind: String) -> float:
 func _grow_frontier() -> void:
 	if growth_mode == 3 or recovery_active:
 		return
-	if stock[0] <= REPAIR_COPPER+GROWTH_RESERVE[growth_mode]:
+	if stock[0] <= automatic_floor(0):
 		growth_decision = "Preserving player construction reserve"
 		return
-	if stock[1] < 1:
-		growth_decision = "Waiting for silicon"
+	if stock[1] <= automatic_floor(1):
+		growth_decision = "Waiting for silicon above reserve"
 		return
 	var best: Dictionary = {}
 	for attempt in range(mini(GROWTH_CANDIDATES,nodes.size()*4)):

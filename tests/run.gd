@@ -1506,6 +1506,45 @@ func _initialize() -> void:
 		pass
 	check(Monitor.write(monitor_model,{"last_completed_power_tick":monitor_model.tick},[],monitor_path) == OK,"Atomic latest report replacement")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(monitor_path))
+	# Mature world reserves scale with actual occupied size, and paid
+	# autonomous construction cannot immediately spend the refill.
+	var mature_budget = Model.new(2031)
+	for id in range(1,2031):
+		var y: int = id/41
+		var x: int = id%41 if y%2 == 0 else 40-id%41
+		mature_budget._add(Vector2i(x,y),id-1,"processor")
+	mature_budget.growth_mode = 1
+	mature_budget.stock = [4,4,928,1077,1321,2187,1762]
+	mature_budget.bits = 3048366
+	check(mature_budget.automatic_floor(0) == 26 and mature_budget.automatic_floor(1) == 12,"Mature reserve scales with occupied count")
+	mature_budget._update_recovery()
+	check(mature_budget.recovery_active and not mature_budget._can_autobuild("extractor"),"Mature critical shortage starts recovery immediately")
+	mature_budget.stock[0] = mature_budget.recovery_goal(0)
+	mature_budget.stock[1] = mature_budget.recovery_goal(1)
+	mature_budget._update_recovery()
+	check(not mature_budget.recovery_active and mature_budget._can_autobuild("processor"),"Refill permits paid productive growth")
+	mature_budget.stock[1] = mature_budget.automatic_floor(1)+2
+	check(not mature_budget._can_autobuild("processor") and mature_budget.fabrication_blocker("processor").is_empty(),"Automatic spending preserves silicon for manual crafting")
+	# A known needed deposit, not a generic shortage, justifies an extractor.
+	var specialist = Model.new(204)
+	specialist.growth_mode = 1
+	specialist.stock = [8,40,40,40,40,40,40]
+	specialist.growth_outgoing.resize(1)
+	specialist.growth_outgoing[0] = 5.0
+	specialist.nodes[0].energy = 18.0
+	check(specialist._growth_resource_site(Vector2i.RIGHT) == -1,"Unknown deposits do not justify speculative extractors")
+	specialist.deposits[Vector2i(2,0)] = [0,2]
+	check(specialist._growth_resource_site(Vector2i.RIGHT) == 0,"Known nearby needed copper justifies extraction")
+	specialist.deposits[Vector2i(2,0)][1] = 0
+	check(specialist._growth_resource_site(Vector2i.RIGHT) == -1,"Exhausted site does not justify extraction")
+	specialist._add(Vector2i.LEFT,0,"processor")
+	specialist.inject_infection(1,1)
+	check(specialist._needs_local_defense(specialist.nodes[0]),"Actual linked uncontained infection justifies defense")
+	specialist.nodes[1].isolated = true
+	check(not specialist._needs_local_defense(specialist.nodes[0]),"Contained threat does not cause redundant defense")
+	specialist.nodes[1].isolated = false
+	specialist._add(Vector2i.DOWN,0,"security")
+	check(not specialist._needs_local_defense(specialist.nodes[0]),"Existing defense prevents duplication")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")
