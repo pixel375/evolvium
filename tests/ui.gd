@@ -293,6 +293,13 @@ func _run() -> void:
 	await process_frame
 	check(game.overlay_legend.text.contains("distress") and game.inspect.text.contains("Neural activity"),"Neural overlay and inspector use simulation state")
 	await _capture("neural")
+	game.overlay = 0
+	game.camera.zoom = Vector2.ONE*0.36
+	game.queue_redraw()
+	await get_tree().process_frame
+	await _capture("circuit-medium-zoom")
+	game.overlay = 6
+	game.camera.zoom = Vector2.ONE
 	game.tabs.current_tab = 2
 	game._refresh()
 	var neural_scroll: ScrollContainer = game.tabs.get_current_tab_control()

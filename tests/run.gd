@@ -1606,6 +1606,47 @@ func _initialize() -> void:
 	relay_rotation.nodes[2].isolated = true
 	relay_rotation.tick = 31
 	check(relay_rotation._neural_relay_target(relay_rotation.nodes[1]) != 2,"Relay skips quarantined neighbor")
+	# Independent lateral data links create genuine recurrent loops,
+	# pay for both construction and relay, and learn/prune on evidence.
+	var plastic = Model.new(2629)
+	plastic._add(Vector2i.RIGHT,0,"processor")
+	plastic._add(Vector2i.DOWN,0,"collector")
+	plastic._add(Vector2i(1,1),2,"processor")
+	for component in plastic.nodes:
+		component.energy = 5.0
+	plastic.bits = 1000
+	plastic.stock[0] = 100
+	var before_bridge_stock: int = plastic.stock[0]
+	check(plastic._build_bridge(1,3) and plastic.stock[0] == before_bridge_stock-Model.BRIDGE_COPPER,"Paid lateral path forms a loop without changing power parent")
+	check(plastic.nodes[3].parent == 2 and not plastic._build_bridge(1,0),"Tree edge cannot be duplicated")
+	plastic.nodes[1].neural = [0.0,0.0,1.0]
+	plastic.tick = 7
+	var bridge_paid: float = plastic._neural_relay(plastic.nodes[1],100.0,0)
+	check(is_equal_approx(bridge_paid,Model.NEURAL_RELAY_ENERGY) and plastic.neural_pending.size() == 1,"Processor pays for lateral traffic")
+	plastic._neural_deliver(plastic.nodes[1],plastic.nodes[3])
+	var plastic_key: Vector2i = plastic._bridge_key(1,3)
+	check(plastic.nodes[3].neural_in[2] > 0.0 and plastic.nodes[3].neural[2] == 0.0,"Lateral signal arrives with next-tick latency")
+	plastic.neural_pending.clear()
+	var plastic_copy = Model.new(0)
+	check(plastic_copy.restore(plastic.snapshot()) and plastic_copy.neural_bridges == plastic.neural_bridges and plastic_copy.neural_bridge_peers == plastic.neural_bridge_peers,"Plastic paths and trial evidence persist")
+	var malformed_bridge = plastic.snapshot()
+	malformed_bridge.neural_bridges[plastic_key].weight = 2.0
+	check(not plastic_copy.restore(malformed_bridge),"Reject invalid path strength")
+	var old_bridge_save = plastic.snapshot()
+	old_bridge_save.version = 26
+	for field in ["neural_bridges","neural_bridge_cooldown","neural_bridges_built","neural_bridges_pruned"]:
+		old_bridge_save.erase(field)
+	check(plastic_copy.restore(old_bridge_save) and plastic_copy.neural_bridges.is_empty(),"v26 preserves existing chips without invented paths")
+	var plastic_record: Dictionary = plastic.neural_bridges[plastic_key]
+	plastic_record.attempts = 8
+	plastic_record.delivered = 8
+	plastic_record.utility = 4.0
+	plastic.tick = Model.BRIDGE_WINDOW
+	plastic._adapt_bridges(false)
+	check(plastic.neural_bridges.has(plastic_key) and plastic_record.weight > 0.6 and plastic_record.windows == 1,"Useful path retained and strengthened")
+	plastic.tick += Model.BRIDGE_WINDOW
+	plastic._adapt_bridges(false)
+	check(plastic.neural_bridges.is_empty() and plastic.neural_bridges_pruned == 1 and not plastic._build_bridge(1,3),"Idle path pruned and rejected pair cooldown enforced")
 	var neural_bad = neural_world.snapshot()
 	neural_bad.nodes[1].neural[0] = 1.1
 	check(not restored.restore(neural_bad),"Reject invalid activation")

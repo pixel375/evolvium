@@ -10,6 +10,8 @@ const Items = preload("res://src/item_visuals.gd")
 const HistoryGraph = preload("res://src/history_graph.gd")
 const Spatial = preload("res://src/spatial_index.gd")
 const OVERVIEW_ZOOM = 0.12
+const CHIP_ART_ZOOM = 0.18
+const CHIP_DETAIL_ZOOM = 0.55
 var model = Model.new()
 var camera: Camera2D
 var hud: Label
@@ -1440,6 +1442,7 @@ func _refresh() -> void:
 	details.text += "\nUnissued work rewards %d · Preventive services %d" % [model.withheld_bits,model.service_total]
 	details.text += "\nSignal checks: %d acknowledged / %d failed" % [model.signals_ok,model.signals_failed]
 	details.text += "\nNeural messages: %d · paid relay attempts %d" % [model.neural_messages,model.neural_relay_attempts]
+	details.text += "\nNeural paths: %d active · %d formed · %d pruned" % [model.neural_bridges.size(),model.neural_bridges_built,model.neural_bridges_pruned]
 	details.text += "\nDeployment observations: %d active" % model.growth_trials.size()
 	if tabs.current_tab == 3:
 		for kind in Model.COST:
@@ -1458,7 +1461,7 @@ func _refresh() -> void:
 	demand_power_button.text = "Power sharing: demand" if model.demand_power_enabled else "Power sharing: equal"
 	neural_button.text = "Neural network: on" if model.neural_enabled else "Neural network: off"
 	var chosen: String = chosen_kind
-	overlay_legend.text = ["Teal: powered · dim: unpowered","Blue: cool · red: hot","Dark: low supply · gold: high supply","Red: damaged · green: healthy","Colored dots: mapped deposits · dim: exhausted","Red: infected · amber: isolated · green: immune","Teal: activity · gold: demand · magenta: distress"][overlay]
+	overlay_legend.text = ["Teal: powered · dim: unpowered","Blue: cool · red: hot","Dark: low supply · gold: high supply","Red: damaged · green: healthy","Colored dots: mapped deposits · dim: exhausted","Red: infected · amber: isolated · green: immune","Teal: activity · gold: demand · magenta: distress · violet: trial path"][overlay]
 	_refresh_maintenance()
 	if tabs.current_tab == 1:
 		_refresh_workshop()
@@ -1484,6 +1487,10 @@ func _refresh() -> void:
 		inspect.text = "#%d %s | Health %.0f%% | Heat %.1f | Supply %.2f\nAge %d ticks | Work %d | Charge %.1f" % [
 			n.id,n.kind,n.health,n.heat,n.energy,model.tick-n.born,n.work,n.charge]
 		inspect.text += "\nNeural activity %.0f%% · demand %.0f%% · distress %.0f%%\nReceiver sensitivity %.0f%%" % [100.0*n.neural[0],100.0*n.neural[1],100.0*n.neural[2],100.0*n.neural_gain]
+		if model.neural_bridge_peers.has(n.id):
+			var peer_id: int = model.neural_bridge_peers[n.id]
+			var path_record: Dictionary = model.neural_bridges[model._bridge_key(n.id,peer_id)]
+			inspect.text += "\nAdaptive path #%d · strength %.0f%% · %s" % [peer_id,100.0*path_record.weight,"testing" if path_record.windows == 0 else "retained"]
 		inspect.text += "\n%s%s | Immune memory P:%d T:%d S:%d" % [Model.INFECTION_NAMES[n.infection]," / quarantined" if n.isolated else "",n.immunity[0],n.immunity[1],n.immunity[2]]
 		if model.hub_stock.has(n.id):
 			var local: PackedStringArray = []
@@ -1627,7 +1634,8 @@ func _draw() -> void:
 		return
 	var visible_ids = model.spatial.query(lo,hi)
 	# Small on-screen chips do not need multi-pass geometry or animation.
-	var detail: bool = camera.zoom.x >= 0.55 and visible_ids.size() <= 800
+	var detail: bool = camera.zoom.x >= CHIP_DETAIL_ZOOM and visible_ids.size() <= 800
+	var chip_art: bool = camera.zoom.x >= CHIP_ART_ZOOM
 	if overlay == 4:
 		for pos in model.deposit_spatial.positions(lo,hi):
 			if model.occupied.has(pos):
@@ -1657,6 +1665,33 @@ func _draw() -> void:
 			draw_rect(Rect2(marker-Vector2(8,8),Vector2(16.0*ratio,16)),Color("#b58b4b"))
 			if detail:
 				draw_arc(marker,15.0,-PI/2.0,-PI/2.0+TAU*maxf(0.001,ratio),24,Color("#ffcf66"),2.0,true)
+	# Lateral neural traces are real data-only connections; draw
+	# underneath chip artwork in both normal and neural views.
+	if model.neural_enabled and overlay in [0,6]:
+		for key in model.neural_bridges:
+			var a: Dictionary = model.nodes[key.x]
+			var b: Dictionary = model.nodes[key.y]
+			if not model._bridge_eligible(a,b):
+				continue
+			var p1: Vector2 = Vector2(a.pos)*CELL
+			var p2: Vector2 = Vector2(b.pos)*CELL
+			if not visible_rect.has_point(p1) and not visible_rect.has_point(p2):
+				continue
+			var record: Dictionary = model.neural_bridges[key]
+			var pulse_a: bool = model.neural_recent(key.x,key.y)
+			var pulse_b: bool = model.neural_recent(key.y,key.x)
+			var trace_color: Color = Color("#d1a1ff") if record.windows == 0 else Color("#69e9c4")
+			if not model._bridge_usable(a,b):
+				trace_color = Color("#53435f")
+			else:
+				trace_color = trace_color.darkened(0.35*(1.0-record.weight))
+			draw_line(p1,p2,trace_color,2.6,true)
+			if pulse_a or pulse_b:
+				var phase: float = fmod(elapsed*1.2,1.0)
+				if pulse_a:
+					draw_circle(p1.lerp(p2,phase),2.6,Color("#f6e6ff"))
+				if pulse_b:
+					draw_circle(p2.lerp(p1,phase),2.6,Color("#a2ffe5"))
 	for id in visible_ids:
 		var n: Dictionary = model.nodes[id]
 		var p: Vector2 = Vector2(n.pos)*CELL
@@ -1676,7 +1711,7 @@ func _draw() -> void:
 				draw_line(q,p,color,1.8,detail)
 				if selected == n.id or selected == n.parent:
 					draw_line(q,p,Color("#e1b968"),2.3,true)
-				if detail and n.health > 0.0 and model.nodes[n.parent].health > 0.0:
+				if chip_art and n.health > 0.0 and model.nodes[n.parent].health > 0.0:
 					var phase: float = fmod(elapsed*0.7+float(n.id)*0.17,1.0)
 					if (forward if overlay == 6 else model.signal_recent(n.parent,n.id)):
 						draw_circle(q.lerp(p,phase),2.1,Color("#86ffeb"))
@@ -1720,6 +1755,14 @@ func _draw() -> void:
 		var rect = Rect2(p-Vector2.ONE*size/2.0,Vector2.ONE*size)
 		if detail and overlay == 0:
 			_draw_chip(n,p,rect,color)
+		elif chip_art and overlay == 0:
+			# Cached artwork remains legible in mature worlds without
+			# issuing the expensive individual geometry calls.
+			var art_size: float = 38.0 if n.kind == "core" else 32.0
+			var art_tint: Color = Color.WHITE if n.health > 0.0 and n.energy >= 0.1 else Color(0.55,0.55,0.55)
+			if n.health <= 0.0:
+				art_tint = Color(1.0,0.4,0.4)
+			draw_texture_rect(Items.texture(n.kind),Rect2(p-Vector2.ONE*art_size/2.0,Vector2.ONE*art_size),false,art_tint)
 		elif detail:
 			draw_rect(rect,color.darkened(0.70))
 			draw_rect(rect,color,false,1.4)

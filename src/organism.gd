@@ -1,7 +1,13 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 26
+const VERSION = 27
+const BRIDGE_INTERVAL = 60
+const BRIDGE_WINDOW = 120
+const BRIDGE_RETRY = 600
+const BRIDGE_CAP = 64
+const BRIDGE_BITS = 4
+const BRIDGE_COPPER = 1
 # Three bounded recurrent channels: activity, need, distress.
 const NEURAL_RELAY_INTERVAL = 8
 const NEURAL_RELAY_ENERGY = 0.08
@@ -197,6 +203,12 @@ var neural_pending: Array[Vector2i] = []
 var neural_enabled: bool = true
 var neural_messages: int = 0
 var neural_relay_attempts: int = 0
+# Independent, cyclic data-only edges. One extra edge per endpoint.
+var neural_bridges: Dictionary = {}
+var neural_bridge_peers: Dictionary = {}
+var neural_bridge_cooldown: Dictionary = {}
+var neural_bridges_built: int = 0
+var neural_bridges_pruned: int = 0
 var signals_ok: int = 0
 var signals_failed: int = 0
 var emergency_candidates: Dictionary = {}
@@ -975,6 +987,11 @@ func set_neural_enabled(enabled: bool) -> void:
 	# No stale pulses when returning from a control experiment.
 	for n in nodes:
 		_reset_neural(n)
+	for record in neural_bridges.values():
+		record.since = tick
+		record.attempts = 0
+		record.delivered = 0
+		record.utility = 0.0
 
 func _neural_integrate(n: Dictionary) -> void:
 	if not neural_enabled or n.retired or n.health <= 0.0:
@@ -1008,25 +1025,136 @@ func _neural_integrate(n: Dictionary) -> void:
 	incoming[1] = 0.0
 	incoming[2] = 0.0
 
+func _bridge_key(a: int, b: int) -> Vector2i:
+	return Vector2i(mini(a,b),maxi(a,b))
+
+func _bridge_eligible(a: Dictionary, b: Dictionary) -> bool:
+	return a.id != b.id and not a.retired and not b.retired and a.health > 0.0 and b.health > 0.0 and a.parent != b.id and b.parent != a.id and (a.pos-b.pos).length_squared() == 1
+
+func _bridge_usable(a: Dictionary, b: Dictionary) -> bool:
+	return _bridge_eligible(a,b) and not a.isolated and not b.isolated and a.energy >= SIGNAL_MIN_POWER and b.energy >= SIGNAL_MIN_POWER
+
+func _bridge_exists(a: int, b: int) -> bool:
+	return neural_bridge_peers.get(a,-1) == b
+
+func _build_bridge(a: int, b: int) -> bool:
+	if not neural_enabled or recovery_active or growth_mode == 3 or a < 0 or b < 0 or a >= nodes.size() or b >= nodes.size() or neural_bridges.size() >= BRIDGE_CAP or neural_bridge_peers.has(a) or neural_bridge_peers.has(b):
+		return false
+	var key: Vector2i = _bridge_key(a,b)
+	if neural_bridge_cooldown.get(key,0) > tick or not _bridge_usable(nodes[a],nodes[b]) or nodes[a].infection != 0 or nodes[b].infection != 0:
+		return false
+	if bits < REPAIR_BITS+BRIDGE_BITS or stock[0] < automatic_floor(0)+BRIDGE_COPPER:
+		return false
+	bits -= BRIDGE_BITS
+	stock[0] -= BRIDGE_COPPER
+	neural_bridges[key] = {"since":tick,"attempts":0,"delivered":0,"utility":0.0,"weight":0.6,"windows":0}
+	neural_bridge_peers[a] = b
+	neural_bridge_peers[b] = a
+	neural_bridges_built += 1
+	_log("Neural sprout #%d ↔ #%d" % [a,b])
+	return true
+
+func _prune_bridge(key: Vector2i) -> void:
+	neural_bridges.erase(key)
+	neural_bridge_peers.erase(key.x)
+	neural_bridge_peers.erase(key.y)
+	neural_bridge_cooldown[key] = tick+BRIDGE_RETRY
+	neural_bridges_pruned += 1
+	_log("Neural path pruned #%d ↔ #%d" % [key.x,key.y])
+
+func _adapt_bridges(allow_growth: bool) -> void:
+	if not neural_enabled:
+		return
+	# Evaluate observed traffic even during resource recovery, but do
+	# not construct new paths in manual mode or with protected copper.
+	for key in neural_bridges.keys():
+		var record: Dictionary = neural_bridges[key]
+		if not _bridge_eligible(nodes[key.x],nodes[key.y]):
+			_prune_bridge(key)
+			continue
+		if tick-record.since < BRIDGE_WINDOW:
+			continue
+		var utility: float = record.utility/float(maxi(1,record.attempts))
+		var reliability: float = float(record.delivered)/float(maxi(1,record.attempts))
+		if record.attempts < 4 or reliability < 0.5 or utility < 0.025:
+			_prune_bridge(key)
+			continue
+		record.weight = clampf(lerpf(record.weight,0.4+utility*2.0,0.35),0.35,1.0)
+		record.windows += 1
+		record.since = tick
+		record.attempts = 0
+		record.delivered = 0
+		record.utility = 0.0
+	if tick % BRIDGE_INTERVAL != 0:
+		return
+	for key in neural_bridge_cooldown.keys():
+		if neural_bridge_cooldown[key] <= tick:
+			neural_bridge_cooldown.erase(key)
+	if not allow_growth or recovery_active or growth_mode == 3 or neural_bridges.size() >= mini(BRIDGE_CAP,maxi(1,nodes.size()/8)) or stock[0] < automatic_floor(0)+BRIDGE_COPPER or bits < REPAIR_BITS+BRIDGE_BITS:
+		return
+	var start: int = posmod(floori(float(tick)/BRIDGE_INTERVAL)*17,nodes.size())
+	var best_a: int = -1
+	var best_b: int = -1
+	var best_score: float = 0.05
+	for offset in range(mini(48,nodes.size())):
+		var a: Dictionary = nodes[(start+offset)%nodes.size()]
+		if a.retired or a.health <= 0.0 or a.isolated or a.infection != 0 or a.energy < SIGNAL_MIN_POWER or neural_bridge_peers.has(a.id):
+			continue
+		for direction in DIRECTIONS:
+			var id: int = occupied.get(a.pos+direction,-1)
+			if id < 0 or neural_bridge_peers.has(id):
+				continue
+			var b: Dictionary = nodes[id]
+			if b.infection != 0 or not _bridge_usable(a,b) or neural_bridge_cooldown.get(_bridge_key(a.id,id),0) > tick:
+				continue
+			# Seek complementary activity and needs, not random wiring.
+			var score: float = absf(a.neural[0]-b.neural[0])*0.5+absf(a.neural[1]-b.neural[1])+absf(a.neural[2]-b.neural[2])
+			if score > best_score:
+				best_score = score
+				best_a = a.id
+				best_b = id
+	if best_a >= 0:
+		_build_bridge(best_a,best_b)
+
 func _neural_deliver(sender: Dictionary, target: Dictionary) -> void:
 	if not neural_enabled or sender.health <= 0.0 or target.health <= 0.0 or sender.retired or target.retired or sender.isolated or target.isolated or sender.energy < SIGNAL_MIN_POWER or target.energy < SIGNAL_MIN_POWER:
 		return
-	if target.parent != sender.id and sender.parent != target.id:
-		return
+	var lateral: bool = target.parent != sender.id and sender.parent != target.id
+	var record: Dictionary = {}
+	if lateral:
+		if not _bridge_exists(sender.id,target.id) or not _bridge_usable(sender,target):
+			return
+		record = neural_bridges[_bridge_key(sender.id,target.id)]
+		record.delivered += 1
+		# Credit only incremental information beyond the receiver's
+		# current inbox/local activation. Distress/need outweigh activity.
+		var novelty: float = 0.0
+		for channel in range(3):
+			var payload: float = sender.neural[channel]*record.weight
+			novelty = maxf(novelty,maxf(0.0,payload-maxf(target.neural_in[channel],target.neural[channel]*0.75))*(0.5 if channel == 0 else 1.0))
+		record.utility += novelty
 	# All deliveries occur after the power pass. Inbox max-pooling is
 	# order independent, bounded and cannot cascade in the same tick.
 	for channel in range(3):
-		target.neural_in[channel] = maxf(target.neural_in[channel],sender.neural[channel])
+		target.neural_in[channel] = maxf(target.neural_in[channel],sender.neural[channel]*(record.weight if lateral else 1.0))
 	sender.neural_last_target = target.id
 	sender.neural_last_tick = tick
 	neural_messages += 1
 
 func _neural_relay(n: Dictionary, remaining: float, children: int) -> float:
-	if not neural_enabled or is_processor(n.kind) or n.isolated or (tick+n.id)%NEURAL_RELAY_INTERVAL != 0:
+	if not neural_enabled or n.isolated or (tick+n.id)%NEURAL_RELAY_INTERVAL != 0:
+		return 0.0
+	var bridge_peer: int = neural_bridge_peers.get(n.id,-1)
+	if is_processor(n.kind) and bridge_peer < 0:
 		return 0.0
 	if remaining < NEURAL_RELAY_ENERGY+float(children)*GROWTH_MIN_LINK/LINK_EFFICIENCY or maxf(n.neural[0],maxf(n.neural[1],n.neural[2])) < 0.05:
 		return 0.0
-	var target: int = _neural_relay_target(n)
+	var target: int = -1
+	if bridge_peer >= 0 and (is_processor(n.kind) or floori(float(tick+n.id)/NEURAL_RELAY_INTERVAL)%2 == 0) and _bridge_usable(n,nodes[bridge_peer]):
+		target = bridge_peer
+		neural_bridges[_bridge_key(n.id,target)].attempts += 1
+	elif not is_processor(n.kind):
+		target = _neural_relay_target(n)
 	if target < 0:
 		return 0.0
 	neural_pending.append(Vector2i(n.id,target))
@@ -1049,7 +1177,7 @@ func _neural_relay_target(n: Dictionary) -> int:
 func neural_recent(from_id: int, to_id: int) -> bool:
 	var n: Dictionary = nodes[from_id]
 	var peer: Dictionary = nodes[to_id]
-	return neural_enabled and n.neural_last_target == to_id and n.neural_last_tick >= 0 and tick-n.neural_last_tick <= 2 and not n.retired and n.health > 0.0 and not n.isolated and not peer.retired and peer.health > 0.0 and not peer.isolated and (peer.parent == from_id or n.parent == to_id)
+	return neural_enabled and n.neural_last_target == to_id and n.neural_last_tick >= 0 and tick-n.neural_last_tick <= 2 and not n.retired and n.health > 0.0 and not n.isolated and not peer.retired and peer.health > 0.0 and not peer.isolated and (peer.parent == from_id or n.parent == to_id or (_bridge_exists(from_id,to_id) and _bridge_eligible(n,peer)))
 
 func _signal_target(n: Dictionary) -> int:
 	var start: int = posmod(tick+n.id,4)
@@ -1940,6 +2068,7 @@ func _finish_step(allow_growth: bool) -> void:
 		for n in nodes:
 			if try_reroute(n.id,true):
 				break
+	_adapt_bridges(allow_growth)
 	if tick % HISTORY_INTERVAL == 0:
 		_sample_history()
 	# A repair reserve is protected from autonomous expansion.
@@ -2257,7 +2386,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision, "growth_trials":growth_trials.duplicate(true), "growth_experience":growth_experience.duplicate(true), "growth_learning_enabled":growth_learning_enabled,"growth_mode":growth_mode,"demand_power_enabled":demand_power_enabled,"recovery_active":recovery_active,"recovery_wait":recovery_wait,"remote_rings":remote_rings.duplicate(),"remote_offsets":remote_offsets.duplicate(),"remote_units":remote_units.duplicate(),"remote_trips":remote_trips,"neural_enabled":neural_enabled,"neural_messages":neural_messages,"neural_relay_attempts":neural_relay_attempts}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision, "growth_trials":growth_trials.duplicate(true), "growth_experience":growth_experience.duplicate(true), "growth_learning_enabled":growth_learning_enabled,"growth_mode":growth_mode,"demand_power_enabled":demand_power_enabled,"recovery_active":recovery_active,"recovery_wait":recovery_wait,"remote_rings":remote_rings.duplicate(),"remote_offsets":remote_offsets.duplicate(),"remote_units":remote_units.duplicate(),"remote_trips":remote_trips,"neural_enabled":neural_enabled,"neural_messages":neural_messages,"neural_relay_attempts":neural_relay_attempts,"neural_bridges":neural_bridges.duplicate(true),"neural_bridge_cooldown":neural_bridge_cooldown.duplicate(),"neural_bridges_built":neural_bridges_built,"neural_bridges_pruned":neural_bridges_pruned}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -2287,7 +2416,8 @@ func restore(data: Dictionary) -> bool:
 	var old_distribution: bool = old_gameplay or data.get("version") == 23
 	var old_recovery: bool = old_distribution or data.get("version") == 24
 	var old_neural: bool = old_recovery or data.get("version") == 25
-	if (not old_neural and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_bridges: bool = old_neural or data.get("version") == 26
+	if (not old_bridges and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -2757,6 +2887,43 @@ func restore(data: Dictionary) -> bool:
 		next_neural_enabled = data.neural_enabled
 		next_neural_messages = data.neural_messages
 		next_neural_attempts = data.neural_relay_attempts
+	var next_bridges: Dictionary = {}
+	var next_bridge_peers: Dictionary = {}
+	var next_bridge_cooldown: Dictionary = {}
+	var next_bridges_built: int = 0
+	var next_bridges_pruned: int = 0
+	if not old_bridges:
+		if not data.get("neural_bridges") is Dictionary or data.neural_bridges.size() > BRIDGE_CAP or not data.get("neural_bridge_cooldown") is Dictionary or data.neural_bridge_cooldown.size() > BRIDGE_CAP+32:
+			return false
+		for field in ["neural_bridges_built","neural_bridges_pruned"]:
+			if not data.get(field) is int or data[field] < 0:
+				return false
+		if data.neural_bridges_built-data.neural_bridges_pruned != data.neural_bridges.size():
+			return false
+		for key in data.neural_bridges:
+			if not key is Vector2i or key.x < 0 or key.y <= key.x or key.y >= incoming.size() or next_bridge_peers.has(key.x) or next_bridge_peers.has(key.y):
+				return false
+			if (incoming[key.x].pos-incoming[key.y].pos).length_squared() != 1:
+				return false
+			var record = data.neural_bridges[key]
+			if not record is Dictionary:
+				return false
+			for field in ["since","attempts","delivered","windows"]:
+				if not record.get(field) is int or record[field] < 0:
+					return false
+			if record.since > data.tick or record.delivered > record.attempts or record.attempts > next_neural_attempts:
+				return false
+			if not record.get("weight") is float or not is_finite(record.weight) or record.weight < 0.35 or record.weight > 1.0 or not record.get("utility") is float or not is_finite(record.utility) or record.utility < 0.0 or record.utility > float(record.delivered):
+				return false
+			next_bridges[key] = record.duplicate()
+			next_bridge_peers[key.x] = key.y
+			next_bridge_peers[key.y] = key.x
+		for key in data.neural_bridge_cooldown:
+			if not key is Vector2i or key.x < 0 or key.y <= key.x or key.y >= incoming.size() or not data.neural_bridge_cooldown[key] is int or data.neural_bridge_cooldown[key] < 0 or data.neural_bridge_cooldown[key] > data.tick+BRIDGE_RETRY:
+				return false
+		next_bridge_cooldown = data.neural_bridge_cooldown.duplicate()
+		next_bridges_built = data.neural_bridges_built
+		next_bridges_pruned = data.neural_bridges_pruned
 	var next_recovery_active: bool = false
 	var next_recovery_wait: int = 0
 	var next_remote_rings: Array = [0,0,0]
@@ -2866,6 +3033,11 @@ func restore(data: Dictionary) -> bool:
 	neural_enabled = next_neural_enabled
 	neural_messages = next_neural_messages
 	neural_relay_attempts = next_neural_attempts
+	neural_bridges = next_bridges
+	neural_bridge_peers = next_bridge_peers
+	neural_bridge_cooldown = next_bridge_cooldown
+	neural_bridges_built = next_bridges_built
+	neural_bridges_pruned = next_bridges_pruned
 	neural_pending.clear()
 	recovery_active = next_recovery_active
 	recovery_wait = next_recovery_wait
