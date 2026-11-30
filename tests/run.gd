@@ -1414,6 +1414,61 @@ func _initialize() -> void:
 			demand_world.step()
 			equal_world.step()
 		print("Power comparison seed ",energy_seed,": demand nodes=",demand_world.occupied.size()," work=",demand_world.work_total," Cu=",demand_world.stock[0]," equal nodes=",equal_world.occupied.size()," work=",equal_world.work_total," Cu=",equal_world.stock[0])
+	# Reproduce the reported scale and shortage using a dense, mature
+	# topology, exhausted local veins and a legacy save. No free stock.
+	var stranded = Model.new(1703)
+	for id in range(1,1703):
+		var y: int = id/41
+		var x: int = id%41 if y%2 == 0 else 40-id%41
+		stranded._add(Vector2i(x,y),id-1,"processor")
+	stranded.tick = 5000
+	stranded.copper_drought = 1200
+	stranded.stock = [0,0,0,0,0,0,0]
+	stranded.bits = 5000
+	stranded.growth_mode = 3
+	for x in range(-3,44):
+		for y in range(-3,45):
+			var exhausted: Vector2i = Vector2i(x,y)
+			stranded.deposits[exhausted] = [0,0]
+			stranded.deep_deposits[exhausted] = [3,0]
+	var legacy_stranded = stranded.snapshot()
+	legacy_stranded.version = 24
+	for field in ["recovery_active","recovery_wait","remote_rings","remote_offsets","remote_units","remote_trips"]:
+		legacy_stranded.erase(field)
+	var recovery_world = Model.new(0)
+	check(recovery_world.restore(legacy_stranded),"Mature 1703-chip v24 save migrates")
+	var recovery_reached: bool = false
+	for i in range(300):
+		recovery_world.step()
+		var recovery_ledger: Dictionary = recovery_world.power
+		check(absf(recovery_ledger.generated+recovery_ledger.stored_before-recovery_ledger.used-recovery_ledger.lost-recovery_ledger.unused-recovery_ledger.stored_after)<0.002,"Mature recovery conserves energy")
+		if recovery_world.remote_units[0] > 0 and recovery_world.remote_units[1] > 0 and recovery_world.remote_units[2] > 0 and recovery_world._recovery_ready():
+			recovery_reached = true
+			break
+	check(recovery_reached and recovery_world.stock[1] >= Model.RECOVERY_SILICON and recovery_world.occupied.size() == 1703,"Exhausted mature manual world recovers all three basic materials without rebuilding")
+	check(recovery_world.remote_trips > 0 and recovery_world.remote_units[1] > 0,"Silicon comes from paid expeditions")
+	var recovery_copy = Model.new(0)
+	check(recovery_copy.restore(recovery_world.snapshot()) and recovery_copy.snapshot() == recovery_world.snapshot(),"Recovery cursor and evidence restore")
+	var malformed_recovery = recovery_world.snapshot()
+	malformed_recovery.remote_units[1] = malformed_recovery.remote_trips*Model.RECOVERY_LOAD+1
+	check(not restored.restore(malformed_recovery),"Impossible recovery counts rejected")
+	print("Mature recovery 1703 chips: ticks=",recovery_world.tick-5000," stock=",recovery_world.stock," trips=",recovery_world.remote_trips," units=",recovery_world.remote_units)
+	# Hold expansion for a genuine refill, not merely a one-unit recovery.
+	var refill = Model.new(1704)
+	refill.recovery_active = true
+	refill.stock = [7,0,0,0,0,0,0]
+	check(not refill._can_autobuild("processor"),"Recovery blocks automatic spending")
+	refill.stock = [refill.recovery_goal(0),refill.recovery_goal(1),refill.recovery_goal(2),0,0,0,0]
+	refill._update_recovery()
+	check(not refill.recovery_active and refill._can_autobuild("processor"),"Recovery releases construction after all reserves recover")
+	var no_free_recovery = Model.new(1705)
+	no_free_recovery.recovery_active = true
+	no_free_recovery.stock = [0,0,0,0,0,0,0]
+	no_free_recovery.tick = Model.RECOVERY_INTERVAL
+	var recovery_before = no_free_recovery.snapshot()
+	check(is_zero_approx(no_free_recovery._remote_recovery(0.0)) and no_free_recovery.snapshot() == recovery_before,"No expedition without available power")
+	no_free_recovery.bits = Model.REPAIR_BITS
+	check(is_zero_approx(no_free_recovery._remote_recovery(10.0)) and no_free_recovery.remote_trips == 0,"Expedition protects repair Bits")
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

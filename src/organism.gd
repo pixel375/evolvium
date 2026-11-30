@@ -1,7 +1,13 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 24
+const VERSION = 25
+const RECOVERY_WAIT = 120
+const RECOVERY_INTERVAL = 10
+const RECOVERY_LOAD = 3
+const RECOVERY_SCAN = 32
+const RECOVERY_SILICON = 8
+const RECOVERY_ALUMINUM = 5
 const POWER_EQUAL_FRACTION = 0.5
 const GROWTH_MODES = ["Balanced","Expansion","Conserve","Manual"]
 const GROWTH_CADENCE = [6,3,12,0]
@@ -157,6 +163,14 @@ var demand_power_enabled: bool = true
 var cooling_buffer = PackedFloat64Array()
 var extractor_total: int = 0
 var copper_drought: int = 0
+# Persistent recovery state: remote logistics explores finite seeded
+# deposits beyond the board, independently of frontier link power.
+var recovery_active: bool = false
+var recovery_wait: int = 0
+var remote_rings: Array = [0,0,0]
+var remote_offsets: Array = [0,0,0]
+var remote_units: Array = [0,0,0]
+var remote_trips: int = 0
 var emergency_surveys: int = 0
 var reclaimed_leaves: int = 0
 var withheld_bits: int = 0
@@ -243,8 +257,99 @@ func _basic_target(material: int) -> int:
 func _needs_basic_materials() -> bool:
 	return stock[0] <= copper_target() or stock[1] <= SILICON_PRESSURE or stock[2] <= ALUMINUM_PRESSURE
 
+func recovery_goal(material: int) -> int:
+	return [copper_target()+4,RECOVERY_SILICON,RECOVERY_ALUMINUM][material]
+
+func _critical_shortage() -> bool:
+	return stock[0] <= REPAIR_COPPER+GROWTH_RESERVE[growth_mode] or stock[1] < 3 or stock[2] < 2
+
+func _recovery_ready() -> bool:
+	for material in range(3):
+		if stock[material] < recovery_goal(material):
+			return false
+	return true
+
+func _update_recovery() -> void:
+	if recovery_active:
+		if _recovery_ready():
+			recovery_active = false
+			recovery_wait = 0
+			_log("Recovery completed: basic reserves replenished")
+		return
+	if _critical_shortage():
+		recovery_wait = mini(RECOVERY_WAIT,recovery_wait+1)
+		# A migrated mature circuit already has measured copper pressure.
+		if recovery_wait >= RECOVERY_WAIT or copper_drought >= LONG_SCARCITY:
+			recovery_active = true
+			_log("Resource recovery: automatic expansion paused")
+	else:
+		recovery_wait = maxi(0,recovery_wait-1)
+
+# Enumerate a square perimeter outside the current circuit. A per-material
+# cursor persists through saves, so repeatedly depleted sectors cannot
+# trap the search. Each coordinate has only its original finite vein.
+func _remote_site(ring: int, offset: int) -> Vector2i:
+	var side: int = offset / (2*ring)
+	var along: int = offset % (2*ring)
+	match side:
+		0: return Vector2i(-ring+along,-ring)
+		1: return Vector2i(ring,-ring+along)
+		2: return Vector2i(ring-along,ring)
+		_: return Vector2i(-ring,ring-along)
+
+func _remote_recovery(available: float) -> float:
+	if not recovery_active or tick % RECOVERY_INTERVAL != 0:
+		return 0.0
+	var material: int = -1
+	var deficit: float = 0.0
+	for i in range(3):
+		var goal: int = recovery_goal(i)
+		var missing: float = float(goal-stock[i])/float(goal)
+		if missing > deficit:
+			deficit = missing
+			material = i
+	if material < 0:
+		return 0.0
+	var minimum_ring: int = maxi(3,ceili(radius)+2)
+	var ring: int = maxi(minimum_ring,remote_rings[material])
+	var offset: int = remote_offsets[material] if ring == remote_rings[material] else 0
+	# Abstract powered logistics cost; finite extraction, no free resources.
+	var energy_cost: float = 3.0+minf(2.0,float(ring)*0.025)
+	var bit_cost: int = 2+mini(6,ring/32)
+	if available < energy_cost or bits < REPAIR_BITS+bit_cost:
+		return 0.0
+	bits -= bit_cost
+	remote_trips += 1
+	var recovered: int = 0
+	for attempt in range(RECOVERY_SCAN):
+		var pos: Vector2i = _remote_site(ring,offset)
+		var vein: Array = deposits.get(pos,[])
+		if vein.is_empty():
+			vein = _surface_vein(pos)
+		if not occupied.has(pos) and not _reserved_position(pos) and vein[0] == material and vein[1] > 0:
+			var amount: int = mini(RECOVERY_LOAD,mini(vein[1],recovery_goal(material)-stock[material]))
+			for j in range(amount):
+				if _mine(pos):
+					recovered += 1
+			if recovered > 0:
+				remote_units[material] += recovered
+				# Revisit a partially mined vein next time.
+				if deposits[pos][1] > 0:
+					break
+		offset += 1
+		if offset >= 8*ring:
+			offset = 0
+			ring += 1
+		if recovered > 0:
+			break
+	remote_rings[material] = ring
+	remote_offsets[material] = offset
+	if recovered > 0:
+		_log("Recovery expedition: +%d %s" % [recovered,MATERIALS[material]])
+	return energy_cost
+
 func _can_autobuild(kind: String) -> bool:
-	return growth_mode != 3 and _can_build(kind) and stock[0] >= COST[kind][1]+REPAIR_COPPER+GROWTH_RESERVE[growth_mode]
+	return not recovery_active and growth_mode != 3 and _can_build(kind) and stock[0] >= COST[kind][1]+REPAIR_COPPER+GROWTH_RESERVE[growth_mode]
 
 func _pay(kind: String) -> void:
 	var cost: Array = COST[kind]
@@ -1290,6 +1395,12 @@ func _power_advance(limit: int) -> bool:
 		var build_cost: float = 0.0 if n.isolated else _construction_energy(id,remaining)
 		remaining -= build_cost
 		used += build_cost
+		# The core can fund a recovery expedition even if the frontier
+		# is unpowered. Preserve a minimum downstream link allocation.
+		if id == 0 and power_prospect and not n.isolated and n.infection == 0:
+			var recovery_cost: float = _remote_recovery(remaining-float(child_counts[id])*GROWTH_MIN_LINK/LINK_EFFICIENCY)
+			remaining -= recovery_cost
+			used += recovery_cost
 		var processing: bool = is_processor(n.kind)
 		var experimental: bool = false
 		var eligible: bool = false
@@ -1656,22 +1767,24 @@ func _finish_step(allow_growth: bool) -> void:
 		# A brief recovery does not erase a persistent shortage. Count
 		# pressure up on low stock, down otherwise; bound it by elapsed time.
 		copper_drought = copper_drought+1 if stock[0] <= copper_target() else maxi(0,copper_drought-1)
+		_update_recovery()
 		if growth_mode != 3:
 			if copper_drought >= SCARCITY_WAIT and stock[0] <= REPAIR_COPPER and tick % SCARCITY_WAIT == 0:
 				_reclaim_dormant_leaf()
-			_plan_power()
+			if not recovery_active:
+				_plan_power()
 	if tick % GROWTH_TRIAL_INTERVAL == 0 and not growth_trials.is_empty():
 		_observe_growth_trials()
-	if allow_growth and tick % AUTO_INTERVAL == 0:
+	if allow_growth and not recovery_active and tick % AUTO_INTERVAL == 0:
 		_auto_logistics()
-	if allow_growth and growth_mode != 3 and tick % 12 == 0:
+	if allow_growth and not recovery_active and growth_mode != 3 and tick % 12 == 0:
 		for n in nodes:
 			if try_reroute(n.id):
 				break
 	if tick % HISTORY_INTERVAL == 0:
 		_sample_history()
 	# A repair reserve is protected from autonomous expansion.
-	if tick % 8 == 0 and bits >= REPAIR_BITS and stock[0] >= REPAIR_COPPER:
+	if tick % 8 == 0 and bits >= REPAIR_BITS and stock[0] >= REPAIR_COPPER and (not recovery_active or stock[0] >= recovery_goal(0)+REPAIR_COPPER):
 		for n in nodes:
 			if n.id != 0 and not n.retired and n.health <= 0.0 and nodes[n.parent].health > 0.0 and nodes[n.parent].energy >= 0.1:
 				bits -= REPAIR_BITS
@@ -1682,6 +1795,9 @@ func _finish_step(allow_growth: bool) -> void:
 				_log("Repaired #%d" % n.id)
 				break
 	if not allow_growth:
+		return
+	if recovery_active:
+		growth_decision = "Recovering basic reserves; automatic spending paused"
 		return
 	if growth_mode == 3:
 		growth_decision = "Manual construction"
@@ -1848,10 +1964,13 @@ func growth_prior(kind: String) -> float:
 	return GROWTH_LEARN_WEIGHT*(2.0*score-1.0)
 
 func _grow_frontier() -> void:
-	if growth_mode == 3:
+	if growth_mode == 3 or recovery_active:
 		return
 	if stock[0] <= REPAIR_COPPER+GROWTH_RESERVE[growth_mode]:
 		growth_decision = "Preserving player construction reserve"
+		return
+	if stock[1] < 1:
+		growth_decision = "Waiting for silicon"
 		return
 	var best: Dictionary = {}
 	for attempt in range(mini(GROWTH_CANDIDATES,nodes.size()*4)):
@@ -1925,7 +2044,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision, "growth_trials":growth_trials.duplicate(true), "growth_experience":growth_experience.duplicate(true), "growth_learning_enabled":growth_learning_enabled,"growth_mode":growth_mode,"demand_power_enabled":demand_power_enabled}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision, "growth_trials":growth_trials.duplicate(true), "growth_experience":growth_experience.duplicate(true), "growth_learning_enabled":growth_learning_enabled,"growth_mode":growth_mode,"demand_power_enabled":demand_power_enabled,"recovery_active":recovery_active,"recovery_wait":recovery_wait,"remote_rings":remote_rings.duplicate(),"remote_offsets":remote_offsets.duplicate(),"remote_units":remote_units.duplicate(),"remote_trips":remote_trips}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -1953,7 +2072,8 @@ func restore(data: Dictionary) -> bool:
 	var old_activity: bool = old_growth_learning or data.get("version") == 21
 	var old_gameplay: bool = old_activity or data.get("version") == 22
 	var old_distribution: bool = old_gameplay or data.get("version") == 23
-	if (not old_distribution and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_recovery: bool = old_distribution or data.get("version") == 24
+	if (not old_recovery and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -2396,6 +2516,34 @@ func restore(data: Dictionary) -> bool:
 			return false
 		next_diagnostic_surveys = data.diagnostic_surveys
 		next_growth_decision = data.growth_decision
+	var next_recovery_active: bool = false
+	var next_recovery_wait: int = 0
+	var next_remote_rings: Array = [0,0,0]
+	var next_remote_offsets: Array = [0,0,0]
+	var next_remote_units: Array = [0,0,0]
+	var next_remote_trips: int = 0
+	if not old_recovery:
+		if not data.get("recovery_active") is bool or not data.get("recovery_wait") is int or data.recovery_wait < 0 or data.recovery_wait > RECOVERY_WAIT:
+			return false
+		if not data.get("remote_trips") is int or data.remote_trips < 0 or data.remote_trips > data.tick:
+			return false
+		for field in ["remote_rings","remote_offsets","remote_units"]:
+			if not data.get(field) is Array or data[field].size() != 3:
+				return false
+			for value in data[field]:
+				if not value is int or value < 0:
+					return false
+		for i in range(3):
+			if data.remote_rings[i] > 100000000 or data.remote_offsets[i] >= maxi(1,8*data.remote_rings[i]) or data.remote_units[i] > RECOVERY_LOAD*data.remote_trips:
+				return false
+		if data.remote_units[0]+data.remote_units[1]+data.remote_units[2] > RECOVERY_LOAD*data.remote_trips:
+			return false
+		next_recovery_active = data.recovery_active
+		next_recovery_wait = data.recovery_wait
+		next_remote_rings = data.remote_rings.duplicate()
+		next_remote_offsets = data.remote_offsets.duplicate()
+		next_remote_units = data.remote_units.duplicate()
+		next_remote_trips = data.remote_trips
 	var next_growth_trials: Dictionary = {}
 	var next_growth_experience: Dictionary = {}
 	var next_growth_learning_enabled: bool = false
@@ -2474,6 +2622,12 @@ func restore(data: Dictionary) -> bool:
 	peer_learned = next_peer_learned
 	peer_pending.clear()
 	copper_drought = next_drought
+	recovery_active = next_recovery_active
+	recovery_wait = next_recovery_wait
+	remote_rings = next_remote_rings
+	remote_offsets = next_remote_offsets
+	remote_units = next_remote_units
+	remote_trips = next_remote_trips
 	emergency_surveys = next_emergency
 	reclaimed_leaves = next_reclaimed
 	withheld_bits = next_withheld

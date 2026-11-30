@@ -1328,10 +1328,17 @@ func _refresh() -> void:
 	growth_picker.select(model.growth_mode)
 	growth_mode_hint.text = ["Steady growth · keeps 4 Cu for player builds","Fast growth · repair reserve only","Slow growth · keeps 12 Cu for player builds","No autonomous topology changes; repairs and mining continue"][model.growth_mode]
 	growth_status.text = model.growth_decision
-	if model.stock[0] <= model.copper_target():
-		growth_status.text += "\nCopper shortage"
+	var shortages: PackedStringArray = []
+	for material in range(3):
+		if model.stock[material] <= model._basic_target(material):
+			shortages.append("%s %d" % [Model.MATERIALS[material],model.stock[material]])
+	if not shortages.is_empty():
+		growth_status.text += "\nLow stock: "+", ".join(shortages)
+	if model.recovery_active:
+		growth_status.text += "\nRecovery targets: %d Cu / %d Si / %d Al\nExpeditions: %d · %d Cu / %d Si / %d Al recovered" % [model.recovery_goal(0),model.recovery_goal(1),model.recovery_goal(2),model.remote_trips,model.remote_units[0],model.remote_units[1],model.remote_units[2]]
 	details.text = "Tick CPU %.2f ms · Draw CPU %.2f ms\nRendered %d · Repairs %d\nProspected %d · Reroutes %d\nHubs %d · Auto orders %d\nPower plans %d · Built %d\nDetected %d · Recovered %d\nVariants %d · Extra care %d\nPeer lessons %d/%d" % [last_tick_ms,draw_ms,drawn_items,model.repairs,model.prospect_total,model.reroutes,model.hub_stock.size(),model.auto_orders,model.power_regions.size(),model.power_builds,model.outbreak.detected,model.outbreak.recovered,model.mutation_total,model.intensive_total,model.peer_learned,model.peer_sent]
 	details.text += "\nCopper pressure %d · Surveys %d · Reclaimed %d\nTreasury target %d · Mapped sites %d" % [model.copper_drought,model.emergency_surveys,model.reclaimed_leaves,model.treasury_target(),model.diagnostic_surveys]
+	details.text += "\nRemote expeditions: %d · collected %s" % [model.remote_trips,str(model.remote_units)]
 	details.text += "\nUnissued work rewards %d · Preventive services %d" % [model.withheld_bits,model.service_total]
 	details.text += "\nSignal checks: %d acknowledged / %d failed" % [model.signals_ok,model.signals_failed]
 	details.text += "\nDeployment observations: %d active" % model.growth_trials.size()
