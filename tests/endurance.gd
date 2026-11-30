@@ -11,6 +11,8 @@ func _run() -> void:
 	var sim = Model.new(2026)
 	if "--no-growth-learning" in OS.get_cmdline_user_args():
 		sim.growth_learning_enabled = false
+	if "--no-neural" in OS.get_cmdline_user_args():
+		sim.set_neural_enabled(false)
 	if "--equal-power" in OS.get_cmdline_user_args():
 		sim.demand_power_enabled = false
 	print("Endurance construction learning=",sim.growth_learning_enabled," growth mode=",Model.GROWTH_MODES[sim.growth_mode]," demand power=",sim.demand_power_enabled)
@@ -23,7 +25,7 @@ func _run() -> void:
 			quit(1)
 			return
 		if (i+1)%1000 == 0:
-			print("Endurance tick=",sim.tick," active=",sim.occupied.size()," historical=",sim.nodes.size()," bits=",sim.bits," target=",sim.treasury_target()," withheld=",sim.withheld_bits," services=",sim.service_total," stock=",sim.stock," recovery=",sim.recovery_active," remote_trips=",sim.remote_trips," remote_units=",sim.remote_units," copper=",sim.stock[0]," copper_target=",sim.copper_target()," pressure=",sim.copper_drought," mapped=",sim.diagnostic_surveys," signal_ok=",sim.signals_ok," signal_failed=",sim.signals_failed," frontier=",sim.growth_decision," deployment_trials=",sim.growth_trials.size()," deployment_experience=",sim.growth_experience," surveys=",sim.emergency_surveys," reclaimed=",sim.reclaimed_leaves," elapsed_us=",Time.get_ticks_usec()-start)
+			print("Endurance tick=",sim.tick," active=",sim.occupied.size()," historical=",sim.nodes.size()," bits=",sim.bits," target=",sim.treasury_target()," withheld=",sim.withheld_bits," services=",sim.service_total," stock=",sim.stock," recovery=",sim.recovery_active," remote_trips=",sim.remote_trips," remote_units=",sim.remote_units," copper=",sim.stock[0]," copper_target=",sim.copper_target()," pressure=",sim.copper_drought," mapped=",sim.diagnostic_surveys," signal_ok=",sim.signals_ok," signal_failed=",sim.signals_failed," neural_messages=",sim.neural_messages," neural_relays=",sim.neural_relay_attempts," frontier=",sim.growth_decision," deployment_trials=",sim.growth_trials.size()," deployment_experience=",sim.growth_experience," surveys=",sim.emergency_surveys," reclaimed=",sim.reclaimed_leaves," elapsed_us=",Time.get_ticks_usec()-start)
 			var copy = Model.new(0)
 			if not copy.restore(sim.snapshot()) or copy.snapshot() != sim.snapshot():
 				push_error("Endurance snapshot mismatch at %d" % sim.tick)

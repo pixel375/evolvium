@@ -1548,6 +1548,63 @@ func _initialize() -> void:
 	specialist.nodes[1].isolated = false
 	specialist._add(Vector2i.DOWN,0,"security")
 	check(not specialist._needs_local_defense(specialist.nodes[0]),"Existing defense prevents duplication")
+	# Neural signals propagate through actual links with one-tick
+	# inbox latency, bounded activations and no fictitious work credit.
+	var neural_world = Model.new(2626)
+	neural_world._add(Vector2i.RIGHT,0,"collector")
+	neural_world._add(Vector2i(2,0),1,"processor")
+	for i in range(40):
+		neural_world.step(false)
+		var neural_ledger: Dictionary = neural_world.power
+		check(absf(neural_ledger.generated+neural_ledger.stored_before-neural_ledger.stored_after-neural_ledger.used-neural_ledger.lost-neural_ledger.unused)<0.00001,"Neural relay energy conserved")
+	check(neural_world.neural_messages > 0 and neural_world.neural_relay_attempts > 0,"Powered network exchanges paid messages through support chips")
+	var neural_copy = Model.new(0)
+	check(neural_copy.restore(neural_world.snapshot()),"Neural state restores")
+	for i in range(20):
+		neural_world.step(false)
+		neural_copy.step(false)
+	check(neural_copy.snapshot() == neural_world.snapshot(),"Neural state deterministic after restore")
+	var wave = Model.new(2627)
+	wave._add(Vector2i.RIGHT,0,"collector")
+	wave._add(Vector2i(2,0),1,"processor")
+	for component in wave.nodes:
+		component.energy = 5.0
+	wave.nodes[0].neural = [0.0,0.0,1.0]
+	wave._neural_deliver(wave.nodes[0],wave.nodes[1])
+	check(wave.nodes[1].neural[2] == 0.0 and wave.nodes[1].neural_in[2] == 1.0,"No same-tick neural cascade")
+	wave._neural_integrate(wave.nodes[1])
+	check(wave.nodes[1].neural[2] > 0.0 and wave.nodes[2].neural_in[2] == 0.0,"Next tick integrates attenuated distress")
+	wave._neural_deliver(wave.nodes[1],wave.nodes[2])
+	wave._neural_integrate(wave.nodes[2])
+	check(wave.nodes[2].neural[2] > 0.0 and wave.nodes[2].neural[2] < wave.nodes[1].neural[2],"Multi-hop signal attenuates")
+	wave.nodes[1].isolated = true
+	var messages_before: int = wave.neural_messages
+	wave._neural_deliver(wave.nodes[0],wave.nodes[1])
+	check(wave.neural_messages == messages_before,"Isolation blocks neural transmission")
+	var neural_bad = neural_world.snapshot()
+	neural_bad.nodes[1].neural[0] = 1.1
+	check(not restored.restore(neural_bad),"Reject invalid activation")
+	var neural_legacy = neural_world.snapshot()
+	neural_legacy.version = 25
+	for key in ["neural_enabled","neural_messages","neural_relay_attempts"]:
+		neural_legacy.erase(key)
+	for component in neural_legacy.nodes:
+		for key in ["neural","neural_in","neural_gain","neural_activity","neural_last_target","neural_last_tick"]:
+			component.erase(key)
+	check(restored.restore(neural_legacy) and restored.neural_enabled and restored.neural_messages == 0 and restored.nodes[1].neural == [0.0,0.0,0.0],"Existing organism migrates without invented neural activity")
+	neural_world.set_neural_enabled(false)
+	var prior_messages: int = neural_world.neural_messages
+	for i in range(20):
+		neural_world.step(false)
+	check(neural_world.neural_messages == prior_messages and neural_world.nodes[1].neural == [0.0,0.0,0.0],"Control disables signals and modulation")
+	for neural_seed in [11,29,2026]:
+		var living_world = Model.new(neural_seed)
+		var control_world = Model.new(neural_seed)
+		control_world.set_neural_enabled(false)
+		for i in range(600):
+			living_world.step()
+			control_world.step()
+		print("Neural comparison seed ",neural_seed,": enabled nodes=",living_world.occupied.size()," work=",living_world.work_total," messages=",living_world.neural_messages," relay=",living_world.neural_relay_attempts," control nodes=",control_world.occupied.size()," work=",control_world.work_total)
 	var invalid_job = factory.snapshot()
 	invalid_job.jobs = [{"kind":"processor","mode":"place","worker":999}]
 	check(not restored.restore(invalid_job), "Malformed queue rejected")

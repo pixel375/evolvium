@@ -49,6 +49,7 @@ var care_button: Button
 var sharing_button: Button
 var growth_learning_button: Button
 var demand_power_button: Button
+var neural_button: Button
 var slot_picker: Choice
 var active_slot: int = 0
 var allow_autosave: bool = true
@@ -280,7 +281,7 @@ func _ready() -> void:
 	hud.hide()
 	_section(overview,"VIEW")
 	var overlay_picker = Choice.new()
-	for name in ["Circuit","Heat","Energy","Health","Resources","Infection"]:
+	for name in ["Circuit","Heat","Energy","Health","Resources","Infection","Neural"]:
 		overlay_picker.add_item(name)
 	overlay_picker.item_selected.connect(func(index): overlay = index; render_elapsed = 1.0)
 	overview.add_child(overlay_picker)
@@ -347,6 +348,8 @@ func _ready() -> void:
 	sharing_button = _button(lab,"Peer learning off",_toggle_sharing)
 	growth_learning_button = _button(lab,"Construction learning on",_toggle_growth_learning)
 	demand_power_button = _button(lab,"Power sharing: demand",_toggle_power_distribution)
+	neural_button = _button(lab,"Neural network: on",_toggle_neural)
+	_label(lab).text = "Neural mode shares local activity, demand and distress along real links."
 	_label(lab).text = "Clone Main before destructive experiments. Select a chip in the circuit first."
 	var data = _page("Data")
 	_section(data,"SYSTEM MONITOR")
@@ -1160,6 +1163,11 @@ func _toggle_mutation() -> void:
 		model.mutation_enabled = not model.mutation_enabled
 		status.text = "Fictional variation enabled" if model.mutation_enabled else "New variation disabled; existing variants remain"
 
+func _toggle_neural() -> void:
+	if _at_boundary():
+		model.set_neural_enabled(not model.neural_enabled)
+		status.text = "Neural network enabled" if model.neural_enabled else "Neural network disabled (control mode)"
+
 func _toggle_power_distribution() -> void:
 	if _at_boundary():
 		model.demand_power_enabled = not model.demand_power_enabled
@@ -1431,6 +1439,7 @@ func _refresh() -> void:
 	details.text += "\nRemote expeditions: %d · collected %s" % [model.remote_trips,str(model.remote_units)]
 	details.text += "\nUnissued work rewards %d · Preventive services %d" % [model.withheld_bits,model.service_total]
 	details.text += "\nSignal checks: %d acknowledged / %d failed" % [model.signals_ok,model.signals_failed]
+	details.text += "\nNeural messages: %d · paid relay attempts %d" % [model.neural_messages,model.neural_relay_attempts]
 	details.text += "\nDeployment observations: %d active" % model.growth_trials.size()
 	if tabs.current_tab == 3:
 		for kind in Model.COST:
@@ -1447,8 +1456,9 @@ func _refresh() -> void:
 	sharing_button.text = "Peer learning on" if model.sharing_enabled else "Peer learning off"
 	growth_learning_button.text = "Experimental construction learning: on" if model.growth_learning_enabled else "Experimental construction learning: off"
 	demand_power_button.text = "Power sharing: demand" if model.demand_power_enabled else "Power sharing: equal"
+	neural_button.text = "Neural network: on" if model.neural_enabled else "Neural network: off"
 	var chosen: String = chosen_kind
-	overlay_legend.text = ["Teal: powered · dim: unpowered","Blue: cool · red: hot","Dark: low supply · gold: high supply","Red: damaged · green: healthy","Colored dots: mapped deposits · dim: exhausted","Red: infected · amber: isolated · green: immune"][overlay]
+	overlay_legend.text = ["Teal: powered · dim: unpowered","Blue: cool · red: hot","Dark: low supply · gold: high supply","Red: damaged · green: healthy","Colored dots: mapped deposits · dim: exhausted","Red: infected · amber: isolated · green: immune","Teal: activity · gold: demand · magenta: distress"][overlay]
 	_refresh_maintenance()
 	if tabs.current_tab == 1:
 		_refresh_workshop()
@@ -1473,6 +1483,7 @@ func _refresh() -> void:
 		selection_build_button.disabled = n.retired or n.health <= 0.0
 		inspect.text = "#%d %s | Health %.0f%% | Heat %.1f | Supply %.2f\nAge %d ticks | Work %d | Charge %.1f" % [
 			n.id,n.kind,n.health,n.heat,n.energy,model.tick-n.born,n.work,n.charge]
+		inspect.text += "\nNeural activity %.0f%% · demand %.0f%% · distress %.0f%%\nReceiver sensitivity %.0f%%" % [100.0*n.neural[0],100.0*n.neural[1],100.0*n.neural[2],100.0*n.neural_gain]
 		inspect.text += "\n%s%s | Immune memory P:%d T:%d S:%d" % [Model.INFECTION_NAMES[n.infection]," / quarantined" if n.isolated else "",n.immunity[0],n.immunity[1],n.immunity[2]]
 		if model.hub_stock.has(n.id):
 			var local: PackedStringArray = []
@@ -1653,6 +1664,13 @@ func _draw() -> void:
 			var q: Vector2 = Vector2(model.nodes[n.parent].pos)*CELL
 			if visible_rect.has_point(p) or visible_rect.has_point(q):
 				var color = Color("#167b83") if n.energy > 0.5 else Color("#263741")
+				var forward: bool = model.neural_recent(n.parent,n.id) if overlay == 6 else false
+				var backward: bool = model.neural_recent(n.id,n.parent) if overlay == 6 else false
+				if overlay == 6:
+					color = Color("#526b6e") if forward or backward else Color("#27353e")
+					if forward or backward:
+						var emitter: Dictionary = model.nodes[n.parent] if forward else n
+						color = _neural_color(emitter)
 				if detail:
 					draw_line(q,p,color.darkened(0.5),4.0,true)
 				draw_line(q,p,color,1.8,detail)
@@ -1660,9 +1678,9 @@ func _draw() -> void:
 					draw_line(q,p,Color("#e1b968"),2.3,true)
 				if detail and n.health > 0.0 and model.nodes[n.parent].health > 0.0:
 					var phase: float = fmod(elapsed*0.7+float(n.id)*0.17,1.0)
-					if model.signal_recent(n.parent,n.id):
+					if (forward if overlay == 6 else model.signal_recent(n.parent,n.id)):
 						draw_circle(q.lerp(p,phase),2.1,Color("#86ffeb"))
-					if model.signal_recent(n.id,n.parent):
+					if (backward if overlay == 6 else model.signal_recent(n.id,n.parent)):
 						draw_circle(p.lerp(q,phase),2.1,Color("#a5b4ff"))
 		if not visible_rect.has_point(p):
 			continue
@@ -1695,6 +1713,7 @@ func _draw() -> void:
 					color = Color("#efb75b")
 				elif n.infection == 0 and (n.immunity[0] > 0 or n.immunity[1] > 0 or n.immunity[2] > 0):
 					color = Color("#5ce5aa")
+			6: color = _neural_color(n)
 		if n.health <= 0.0 and overlay != 3:
 			color = Color("#8c3c42")
 		var size: float = 30.0 if n.kind == "core" else 19.0
@@ -1722,6 +1741,11 @@ func _draw() -> void:
 				draw_circle(candidate_point,3.0,Color("#bda1ff"))
 
 	draw_ms = float(Time.get_ticks_usec()-start)/1000.0
+
+func _neural_color(n: Dictionary) -> Color:
+	var color = Color("#24363f").lerp(Color("#63f5d2"),n.neural[0])
+	color = color.lerp(Color("#f7c46a"),n.neural[1])
+	return color.lerp(Color("#e97bdc"),n.neural[2])
 
 # Subtle board vias are drawn only at close zoom, with bounded visible
 # grid work; functional chips get distinct silhouettes and status LEDs.

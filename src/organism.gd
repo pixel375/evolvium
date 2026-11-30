@@ -1,7 +1,13 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 25
+const VERSION = 26
+# Three bounded recurrent channels: activity, need, distress.
+const NEURAL_RELAY_INTERVAL = 8
+const NEURAL_RELAY_ENERGY = 0.08
+const NEURAL_MEMORY = 0.65
+const NEURAL_GAIN_MIN = 0.25
+const NEURAL_GAIN_MAX = 0.85
 const RECOVERY_WAIT = 120
 const RECOVERY_INTERVAL = 10
 const RECOVERY_LOAD = 3
@@ -187,6 +193,10 @@ var growth_mode: int = 0
 var growth_outgoing = PackedFloat64Array()
 # Transient addressed packets: at most two per processor per tick.
 var signal_pending: Array[Vector2i] = []
+var neural_pending: Array[Vector2i] = []
+var neural_enabled: bool = true
+var neural_messages: int = 0
+var neural_relay_attempts: int = 0
 var signals_ok: int = 0
 var signals_failed: int = 0
 var emergency_candidates: Dictionary = {}
@@ -213,7 +223,7 @@ func _add(pos: Vector2i, parent: int, kind: String) -> void:
 		"heat": 20.0, "energy": 0.0, "born": tick, "work": 0, "charge": 0.0,
 		"tasks": [0, 0], "completed": [0, 0], "policy": [0.0,0.0,0.0,0.0,0.0,0.0],
 		"trials": [0,0,0,0,0,0], "action": 1, "retired": false,
-		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0,0], "security_active": false, "cooling_active":false, "phenotype":0, "care_ticks":0, "care_memory":[0.0,0.0,0.0], "peer_mask":0, "signal_ok":0, "signal_failed":0, "signal_last_target":-1, "signal_last_tick":-1})
+		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0,0], "security_active": false, "cooling_active":false, "phenotype":0, "care_ticks":0, "care_memory":[0.0,0.0,0.0], "peer_mask":0, "signal_ok":0, "signal_failed":0, "signal_last_target":-1, "signal_last_tick":-1,"neural":[0.0,0.0,0.0],"neural_in":[0.0,0.0,0.0],"neural_gain":0.65,"neural_activity":0.0,"neural_last_target":-1,"neural_last_tick":-1})
 	# Inherit estimates, never the parent’s observation counts or completed work.
 	if parent >= 0 and is_processor(kind) and is_processor(nodes[parent].kind):
 		for i in range(6):
@@ -706,6 +716,7 @@ func _complete_construction(job: Dictionary) -> void:
 		n.care_memory = [0.0,0.0,0.0]
 		n.peer_mask = 0
 		n.security_active = false
+		_reset_neural(n)
 		n.kind = job.kind
 		n.health = 100.0
 		n.heat = 20.0
@@ -876,11 +887,19 @@ func _choose_action(n: Dictionary, remaining: float, adaptive: bool = true) -> i
 			return 0
 		return 1 if efficient and index == 1 else 2
 	var best: int = 1 if efficient else 0
-	if n.policy[context] > n.policy[context+best]:
+	# Neural signals bias feasible actions only; local measured values
+	# remain the primary policy. Distress inhibits expensive bursts.
+	var impulse: float = 0.0
+	if neural_enabled:
+		impulse = 0.2*n.neural[0]+0.15*n.neural[1]-0.45*n.neural[2]
+	var best_score: float = n.policy[context+best]+impulse*float(best)
+	if n.policy[context] > best_score:
 		best = 0
-	if efficient and n.policy[context+1] > n.policy[context+best]:
+		best_score = n.policy[context]
+	if efficient and n.policy[context+1]+impulse > best_score:
 		best = 1
-	if burst and n.policy[context+2] > n.policy[context+best]:
+		best_score = n.policy[context+1]+impulse
+	if burst and n.policy[context+2]+2.0*impulse > best_score:
 		best = 2
 	return best
 
@@ -941,6 +960,78 @@ func _deliver_experience() -> void:
 
 # A signal is addressed to a real neighboring component on an active
 # parent-child link. Rotate direction priority without consuming RNG.
+func _reset_neural(n: Dictionary) -> void:
+	n.neural = [0.0,0.0,0.0]
+	n.neural_in = [0.0,0.0,0.0]
+	n.neural_gain = 0.65
+	n.neural_activity = 0.0
+	n.neural_last_target = -1
+	n.neural_last_tick = -1
+
+func set_neural_enabled(enabled: bool) -> void:
+	if step_pending or neural_enabled == enabled:
+		return
+	neural_enabled = enabled
+	# No stale pulses when returning from a control experiment.
+	for n in nodes:
+		_reset_neural(n)
+
+func _neural_integrate(n: Dictionary) -> void:
+	if not neural_enabled or n.retired or n.health <= 0.0:
+		return
+	var activity: float = n.neural_activity
+	var demand: float = clampf((1.0-n.energy),0.0,1.0)
+	if is_processor(n.kind):
+		demand = maxf(demand,float(n.tasks[0]+n.tasks[1])/float(2*TASK_CAP))
+	if order_workers.has(n.id):
+		demand = maxf(demand,0.8)
+	var alarm: float = maxf(clampf((n.heat-38.0)/15.0,0.0,1.0),1.0-n.health/100.0)
+	if n.infection > 0:
+		alarm = 1.0
+	var incoming: Array = n.neural_in
+	var activation: Array = n.neural
+	# Adapt receiver sensitivity to whether received demand predicts
+	# the receiver's own observed workload. This is a local heuristic,
+	# not backpropagation or a claim of general intelligence.
+	if not n.isolated and incoming[1] > 0.01:
+		var aligned: float = clampf(1.0-absf(incoming[1]-demand),NEURAL_GAIN_MIN,NEURAL_GAIN_MAX)
+		n.neural_gain = lerpf(n.neural_gain,aligned,0.02)
+	activation[0] = lerpf(activation[0],maxf(activity,incoming[0]*n.neural_gain),1.0-NEURAL_MEMORY)
+	activation[1] = lerpf(activation[1],maxf(demand,incoming[1]*n.neural_gain),1.0-NEURAL_MEMORY)
+	activation[2] = lerpf(activation[2],maxf(alarm,incoming[2]*n.neural_gain),1.0-NEURAL_MEMORY)
+	incoming[0] = 0.0
+	incoming[1] = 0.0
+	incoming[2] = 0.0
+
+func _neural_deliver(sender: Dictionary, target: Dictionary) -> void:
+	if not neural_enabled or sender.health <= 0.0 or target.health <= 0.0 or sender.retired or target.retired or sender.isolated or target.isolated or sender.energy < SIGNAL_MIN_POWER or target.energy < SIGNAL_MIN_POWER:
+		return
+	if target.parent != sender.id and sender.parent != target.id:
+		return
+	# All deliveries occur after the power pass. Inbox max-pooling is
+	# order independent, bounded and cannot cascade in the same tick.
+	for channel in range(3):
+		target.neural_in[channel] = maxf(target.neural_in[channel],sender.neural[channel])
+	sender.neural_last_target = target.id
+	sender.neural_last_tick = tick
+	neural_messages += 1
+
+func _neural_relay(n: Dictionary, remaining: float, children: int) -> float:
+	if not neural_enabled or is_processor(n.kind) or n.isolated or (tick+n.id)%NEURAL_RELAY_INTERVAL != 0:
+		return 0.0
+	if remaining < NEURAL_RELAY_ENERGY+float(children)*GROWTH_MIN_LINK/LINK_EFFICIENCY or maxf(n.neural[0],maxf(n.neural[1],n.neural[2])) < 0.05:
+		return 0.0
+	var target: int = _signal_target(n)
+	if target < 0:
+		return 0.0
+	neural_pending.append(Vector2i(n.id,target))
+	neural_relay_attempts += 1
+	return NEURAL_RELAY_ENERGY
+
+func neural_recent(from_id: int, to_id: int) -> bool:
+	var n: Dictionary = nodes[from_id]
+	return neural_enabled and n.neural_last_target == to_id and n.neural_last_tick >= 0 and tick-n.neural_last_tick <= 2 and not n.retired and n.health > 0.0
+
 func _signal_target(n: Dictionary) -> int:
 	var start: int = posmod(tick+n.id,4)
 	for offset in range(4):
@@ -974,6 +1065,8 @@ func _resolve_signal(packet: Vector2i) -> void:
 		sender.signal_last_target = packet.y
 		sender.signal_last_tick = tick
 		signals_ok += 1
+		if neural_enabled:
+			_neural_deliver(sender,nodes[packet.y])
 	else:
 		sender.signal_failed += 1
 		signals_failed += 1
@@ -1226,6 +1319,7 @@ func _service(n: Dictionary, remaining: float) -> float:
 func _power_begin(adaptive: bool, allow_research: bool, allow_prospect: bool) -> void:
 	peer_pending.clear()
 	signal_pending.clear()
+	neural_pending.clear()
 	emergency_candidates = _emergency_candidates() if allow_prospect else {}
 	emergency_survey_done = false
 	power_adaptive = adaptive
@@ -1266,6 +1360,9 @@ func _power_weight(id: int) -> float:
 		weight += 1.0
 	if n.kind == "cooler" and nodes[n.parent].heat >= 38.0:
 		weight += 0.75
+	if neural_enabled:
+		# Bounded regional feedback; the equal-share floor remains intact.
+		weight += 0.75*n.neural[1]+0.35*n.neural[2]
 	if n.kind == "collector" or (n.kind == "generator" and generator_output(n.pos) > 0.0):
 		weight *= 0.65
 	return maxf(0.5,weight)
@@ -1294,19 +1391,26 @@ func _power_advance(limit: int) -> bool:
 	if power_phase == 0:
 		return true
 	if power_phase == 3:
-		var packet_stop: int = mini(signal_pending.size(),power_cursor+maxi(1,limit))
+		var packet_count: int = signal_pending.size()+neural_pending.size()
+		var packet_stop: int = mini(packet_count,power_cursor+maxi(1,limit))
 		for i in range(power_cursor,packet_stop):
-			_resolve_signal(signal_pending[i])
+			if i < signal_pending.size():
+				_resolve_signal(signal_pending[i])
+			else:
+				var packet: Vector2i = neural_pending[i-signal_pending.size()]
+				_neural_deliver(nodes[packet.x],nodes[packet.y])
 		power_cursor = packet_stop
-		if power_cursor < signal_pending.size():
+		if power_cursor < packet_count:
 			return false
 		signal_pending.clear()
+		neural_pending.clear()
 		return _finish_power_pass()
 	var stop: int = mini(nodes.size(),power_cursor+maxi(1,limit))
 	if power_phase == 1:
 		for i in range(power_cursor,stop):
 			var n: Dictionary = nodes[i]
 			power.stored_before += n.charge
+			_neural_integrate(n)
 			if n.retired or n.health <= 0.0 or n.parent < 0:
 				continue
 			child_counts[n.parent] += 1
@@ -1479,6 +1583,10 @@ func _power_advance(limit: int) -> bool:
 			var share_cost: float = _share_experience(n,remaining)
 			remaining -= share_cost
 			used += share_cost
+		if neural_enabled:
+			var relay_cost: float = _neural_relay(n,remaining,child_counts[id])
+			remaining -= relay_cost
+			used += relay_cost
 		growth_outgoing[id] = remaining
 		var sent: float = remaining if child_counts[id] > 0 else 0.0
 		var efficiency: float = LINK_EFFICIENCY
@@ -1487,6 +1595,9 @@ func _power_advance(limit: int) -> bool:
 			efficiency = REGULATOR_EFFICIENCY
 		_distribute_power(id,sent*efficiency)
 		var link_loss: float = sent*(1.0-efficiency)
+		if neural_enabled:
+			# Actual operation/transfer, never a decorative random pulse.
+			n.neural_activity = clampf(float(completed)*0.5+float(mined)*0.5+minf(0.5,sent*efficiency*0.25)+float(build_cost > 0.0)*0.5+float(n.security_active or n.cooling_active)*0.5,0.0,1.0)
 		power.unused += remaining-sent
 		power.used += used
 		power.lost += loss + link_loss
@@ -1503,13 +1614,14 @@ func _power_advance(limit: int) -> bool:
 				_clear_infection(n,false)
 				n.security_active = false
 				n.cooling_active = false
+				_reset_neural(n)
 				_log("Component #%d failed" % id)
 		if tracked and _deployment_active(n.kind,completed,mined,generated,sent*efficiency,before_charge,n.charge,cooled,n.security_active,build_cost,loss):
 			growth_trials[id].active_ticks += 1
 		power.stored_after += n.charge
 	power_cursor = stop
 	if power_cursor >= nodes.size():
-		if not signal_pending.is_empty():
+		if not signal_pending.is_empty() or not neural_pending.is_empty():
 			power_phase = 3
 			power_cursor = 0
 			return false
@@ -1972,6 +2084,8 @@ func _growth_candidate(parent: Dictionary, pos: Vector2i) -> Dictionary:
 		score += 0.25 if known.is_empty() else 0.0
 		score -= 0.5 if not known.is_empty() and known[1] == 0 else 0.0
 		score += growth_prior(kind)
+		if neural_enabled:
+			score += 0.4*parent.neural[0]-0.6*parent.neural[2]
 		return {"parent":parent.id,"pos":pos,"kind":kind,"score":score,"reason":reason}
 	return {}
 
@@ -2093,6 +2207,7 @@ func dismantle(id: int) -> bool:
 	_clear_infection(n,false)
 	n.security_active = false
 	n.cooling_active = false
+	_reset_neural(n)
 	n.retired = true
 	n.health = 0.0
 	n.energy = 0.0
@@ -2115,6 +2230,7 @@ func damage(id: int) -> void:
 		_clear_infection(nodes[id],false)
 		nodes[id].security_active = false
 		nodes[id].cooling_active = false
+		_reset_neural(nodes[id])
 		nodes[id].health = 0.0
 		nodes[id].energy = 0.0
 		_log("Experiment: disabled #%d" % id)
@@ -2122,7 +2238,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision, "growth_trials":growth_trials.duplicate(true), "growth_experience":growth_experience.duplicate(true), "growth_learning_enabled":growth_learning_enabled,"growth_mode":growth_mode,"demand_power_enabled":demand_power_enabled,"recovery_active":recovery_active,"recovery_wait":recovery_wait,"remote_rings":remote_rings.duplicate(),"remote_offsets":remote_offsets.duplicate(),"remote_units":remote_units.duplicate(),"remote_trips":remote_trips}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision, "growth_trials":growth_trials.duplicate(true), "growth_experience":growth_experience.duplicate(true), "growth_learning_enabled":growth_learning_enabled,"growth_mode":growth_mode,"demand_power_enabled":demand_power_enabled,"recovery_active":recovery_active,"recovery_wait":recovery_wait,"remote_rings":remote_rings.duplicate(),"remote_offsets":remote_offsets.duplicate(),"remote_units":remote_units.duplicate(),"remote_trips":remote_trips,"neural_enabled":neural_enabled,"neural_messages":neural_messages,"neural_relay_attempts":neural_relay_attempts}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -2151,7 +2267,8 @@ func restore(data: Dictionary) -> bool:
 	var old_gameplay: bool = old_activity or data.get("version") == 22
 	var old_distribution: bool = old_gameplay or data.get("version") == 23
 	var old_recovery: bool = old_distribution or data.get("version") == 24
-	if (not old_recovery and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_neural: bool = old_recovery or data.get("version") == 25
+	if (not old_neural and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -2266,6 +2383,22 @@ func restore(data: Dictionary) -> bool:
 				return false
 			n.immunity.append(0)
 			n.security_active = false
+		if old_neural:
+			_reset_neural(n)
+		for field in ["neural","neural_in"]:
+			if not n.get(field) is Array or n[field].size() != 3:
+				return false
+			for activation in n[field]:
+				if not activation is float or not is_finite(activation) or activation < 0.0 or activation > 1.0:
+					return false
+		if not n.get("neural_gain") is float or not is_finite(n.neural_gain) or n.neural_gain < NEURAL_GAIN_MIN or n.neural_gain > NEURAL_GAIN_MAX:
+			return false
+		if not n.get("neural_activity") is float or not is_finite(n.neural_activity) or n.neural_activity < 0.0 or n.neural_activity > 1.0:
+			return false
+		if not n.get("neural_last_tick") is int or not n.get("neural_last_target") is int:
+			return false
+		if n.neural_last_tick < -1 or n.neural_last_tick > data.tick or n.neural_last_target < -1 or n.neural_last_target >= incoming.size() or n.neural_last_target == i or (n.neural_last_tick == -1) != (n.neural_last_target == -1):
+			return false
 		if old_distribution:
 			n.cooling_active = false
 		if not n.get("cooling_active") is bool or (n.cooling_active and (n.kind != "cooler" or n.retired or n.health <= 0.0)):
@@ -2594,6 +2727,17 @@ func restore(data: Dictionary) -> bool:
 			return false
 		next_diagnostic_surveys = data.diagnostic_surveys
 		next_growth_decision = data.growth_decision
+	var next_neural_enabled: bool = true
+	var next_neural_messages: int = 0
+	var next_neural_attempts: int = 0
+	if not old_neural:
+		if not data.get("neural_enabled") is bool or not data.get("neural_messages") is int or not data.get("neural_relay_attempts") is int:
+			return false
+		if data.neural_messages < 0 or data.neural_relay_attempts < 0 or data.neural_messages > next_signals_ok+data.neural_relay_attempts:
+			return false
+		next_neural_enabled = data.neural_enabled
+		next_neural_messages = data.neural_messages
+		next_neural_attempts = data.neural_relay_attempts
 	var next_recovery_active: bool = false
 	var next_recovery_wait: int = 0
 	var next_remote_rings: Array = [0,0,0]
@@ -2700,6 +2844,10 @@ func restore(data: Dictionary) -> bool:
 	peer_learned = next_peer_learned
 	peer_pending.clear()
 	copper_drought = next_drought
+	neural_enabled = next_neural_enabled
+	neural_messages = next_neural_messages
+	neural_relay_attempts = next_neural_attempts
+	neural_pending.clear()
 	recovery_active = next_recovery_active
 	recovery_wait = next_recovery_wait
 	remote_rings = next_remote_rings

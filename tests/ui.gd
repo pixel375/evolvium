@@ -286,5 +286,19 @@ func _run() -> void:
 	await _click_viewport(game.monitor_auto_button,monitor_scroll)
 	check(not game.monitor_auto,"Automatic monitor can be disabled")
 	await _capture("system-monitor")
+	game.tabs.current_tab = 0
+	game.overlay = 6
+	game._refresh()
+	game.queue_redraw()
+	await process_frame
+	check(game.overlay_legend.text.contains("distress") and game.inspect.text.contains("Neural activity"),"Neural overlay and inspector use simulation state")
+	await _capture("neural")
+	game.tabs.current_tab = 2
+	game._refresh()
+	var neural_scroll: ScrollContainer = game.tabs.get_current_tab_control()
+	await _click_viewport(game.neural_button,neural_scroll)
+	check(not game.model.neural_enabled,"Neural control toggle works")
+	await _click_viewport(game.neural_button,neural_scroll)
+	check(game.model.neural_enabled,"Neural control can restore activity")
 	print("Graphical input tests: ",failures," failures")
 	quit(0 if failures == 0 else 1)
