@@ -1728,6 +1728,50 @@ func _initialize() -> void:
 		component.erase("neural_pressure")
 		component.erase("neural_stress")
 	check(regulation_copy.restore(v27_regulation) and regulation_copy.nodes[1].neural_pressure == 0.0,"v27 migration initializes new memory")
+	# A reversible power-route trial measures a fixed local cohort.
+	# Explicit fixture observations isolate acceptance logic from RNG.
+	var route_world = Model.new(2634)
+	route_world._add(Vector2i.RIGHT,0,"processor")
+	route_world._add(Vector2i.DOWN,0,"collector")
+	route_world._add(Vector2i(1,1),1,"processor")
+	route_world.bits = 1000
+	route_world.stock[0] = 100
+	for component in route_world.nodes:
+		component.energy = 5.0
+		component.neural_activity = 0.5
+	route_world.nodes[3].energy = 0.2
+	route_world.nodes[3].neural_activity = 0.0
+	route_world.growth_outgoing.resize(4)
+	route_world.growth_outgoing[2] = 10.0
+	check(route_world._start_route_trial(3,2),"Route baseline starts for clean leaf")
+	var route_copy = Model.new(0)
+	check(route_copy.restore(route_world.snapshot()) and route_copy.snapshot() == route_world.snapshot(),"Baseline trial restores exactly")
+	var route_stock: int = route_world.stock[0]
+	for route_sample in range(Model.ROUTE_WINDOW):
+		route_world.tick += 1
+		route_world._adapt_power_routes(true)
+	check(route_world.nodes[3].parent == 2 and route_world.stock[0] == route_stock-Model.REROUTE_COPPER and route_world.route_trial.phase == 1,"Alternative physical route pays once")
+	check(not route_world.can_dismantle(1),"Old trace anchor protected during trial")
+	check(route_copy.restore(route_world.snapshot()),"Active physical trial restores")
+	route_world.nodes[3].energy = 5.0
+	route_world.nodes[3].neural_activity = 1.0
+	for route_sample in range(Model.ROUTE_WINDOW):
+		route_world.tick += 1
+		route_world._adapt_power_routes(true)
+	check(route_world.routes_retained == 1 and route_world.nodes[3].parent == 2 and route_world.route_trial.is_empty(),"Measured gain retains better route")
+	check(not route_world._start_route_trial(3,1),"Cooldown prevents immediate oscillation")
+	# Use the saved active trial and degrade its new supply.
+	route_copy.nodes[3].energy = 0.0
+	route_copy.nodes[3].neural_activity = 0.0
+	for route_sample in range(Model.ROUTE_WINDOW):
+		route_copy.tick += 1
+		route_copy._adapt_power_routes(true)
+	check(route_copy.routes_reversed == 1 and route_copy.nodes[3].parent == 1,"Unproductive route reverses to reserved original")
+	var v28_route = route_world.snapshot()
+	v28_route.version = 28
+	for field in ["route_trial","route_cooldown","routes_started","routes_retained","routes_reversed","routes_interrupted"]:
+		v28_route.erase(field)
+	check(route_copy.restore(v28_route) and route_copy.routes_started == 0 and route_copy.nodes[3].parent == 2,"v28 migration retains topology without fabricated route evidence")
 	var neural_bad = neural_world.snapshot()
 	neural_bad.nodes[1].neural[0] = 1.1
 	check(not restored.restore(neural_bad),"Reject invalid activation")

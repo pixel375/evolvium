@@ -1,7 +1,11 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 28
+const VERSION = 29
+const ROUTE_INTERVAL = 90
+const ROUTE_WINDOW = 30
+const ROUTE_RETRY = 600
+const ROUTE_MAX_MEMBERS = 9
 const BRIDGE_INTERVAL = 60
 const BRIDGE_WINDOW = 120
 const BRIDGE_RETRY = 600
@@ -213,6 +217,13 @@ var neural_bridge_peers: Dictionary = {}
 var neural_bridge_cooldown: Dictionary = {}
 var neural_bridges_built: int = 0
 var neural_bridges_pruned: int = 0
+# One bounded, reversible physical-route experiment at a time.
+var route_trial: Dictionary = {}
+var route_cooldown: Dictionary = {}
+var routes_started: int = 0
+var routes_retained: int = 0
+var routes_reversed: int = 0
+var routes_interrupted: int = 0
 var signals_ok: int = 0
 var signals_failed: int = 0
 var emergency_candidates: Dictionary = {}
@@ -989,6 +1000,8 @@ func _reset_neural(n: Dictionary) -> void:
 func set_neural_enabled(enabled: bool) -> void:
 	if step_pending or neural_enabled == enabled:
 		return
+	if not enabled and not route_trial.is_empty():
+		_end_route_trial("interrupted")
 	neural_enabled = enabled
 	# No stale pulses when returning from a control experiment.
 	for n in nodes:
@@ -1077,6 +1090,9 @@ func _build_bridge(a: int, b: int) -> bool:
 	if not neural_enabled or recovery_active or growth_mode == 3 or a < 0 or b < 0 or a >= nodes.size() or b >= nodes.size() or neural_bridges.size() >= BRIDGE_CAP or _bridge_degree(a) >= BRIDGE_DEGREE or _bridge_degree(b) >= BRIDGE_DEGREE or _bridge_exists(a,b):
 		return false
 	var key: Vector2i = _bridge_key(a,b)
+	# Preserve both physical route alternatives during a trial.
+	if not route_trial.is_empty() and (key == _bridge_key(route_trial.id,route_trial.old) or key == _bridge_key(route_trial.id,route_trial.candidate)):
+		return false
 	if neural_bridge_cooldown.get(key,0) > tick or not _bridge_usable(nodes[a],nodes[b]) or nodes[a].infection != 0 or nodes[b].infection != 0:
 		return false
 	if bits < REPAIR_BITS+BRIDGE_BITS or stock[0] < automatic_floor(0)+BRIDGE_COPPER:
@@ -1895,6 +1911,8 @@ func repair_selected(id: int) -> bool:
 func reconnect_blocker(id: int, candidate: int) -> String:
 	if id <= 0 or id >= nodes.size() or nodes[id].retired or nodes[id].health <= 0.0 or nodes[id].isolated:
 		return "Select a functioning non-core component"
+	if not route_trial.is_empty() and id == route_trial.id:
+		return "Adaptive route experiment in progress"
 	if candidate < 0 or candidate >= id or candidate == nodes[id].parent:
 		return "No alternate upstream connection"
 	var n: Dictionary = nodes[id]
@@ -1930,6 +1948,8 @@ func reconnect_selected(id: int, candidate: int) -> bool:
 
 func try_reroute(id: int, require_headroom: bool = false) -> bool:
 	if id <= 0 or id >= nodes.size() or bits < REPAIR_BITS+REROUTE_BITS or stock[0] < REPAIR_COPPER+REROUTE_COPPER:
+		return false
+	if not route_trial.is_empty() and id == route_trial.id:
 		return false
 	if require_headroom and stock[0] < automatic_floor(0)+REROUTE_COPPER:
 		return false
@@ -1967,6 +1987,175 @@ func try_reroute(id: int, require_headroom: bool = false) -> bool:
 	reroutes += 1
 	_log("Rerouted #%d to #%d" % [id,best])
 	return true
+
+# Reversible local power-route trials. Restrict the first implementation
+# to leaf processors to avoid moving an unmeasured downstream subtree.
+func _route_clean(id: int) -> bool:
+	var n: Dictionary = nodes[id]
+	return not n.retired and n.health > 0.0 and not n.isolated and n.infection == 0
+
+func _route_leaf(id: int) -> bool:
+	for direction in DIRECTIONS:
+		var child: int = occupied.get(nodes[id].pos+direction,-1)
+		if child >= 0 and nodes[child].parent == id:
+			return false
+	return true
+
+func _route_members(id: int, old: int, candidate: int) -> Array:
+	var members: Array = [id,old,candidate]
+	for parent_id in [old,candidate]:
+		for direction in DIRECTIONS:
+			var child: int = occupied.get(nodes[parent_id].pos+direction,-1)
+			if child >= 0 and nodes[child].parent == parent_id and not members.has(child):
+				members.append(child)
+	members.sort()
+	return members
+
+func _route_score(n: Dictionary) -> float:
+	# Bounded local outcome: delivered operating supply, actual paid
+	# activity and physical condition. Not a global efficiency estimate.
+	var minimum: float = maxf(0.35,_minimum_growth_supply(n.kind)) if n.kind != "core" else 1.0
+	var supply: float = clampf(n.energy/minimum,0.0,1.0)
+	var thermal: float = 1.0-clampf((n.heat-38.0)/20.0,0.0,1.0)
+	return 0.45*supply+0.35*n.neural_activity+0.1*thermal+0.1*n.health/100.0
+
+func _route_affordable() -> bool:
+	return bits >= REPAIR_BITS+REROUTE_BITS and stock[0] >= maxi(REPAIR_COPPER,automatic_floor(0))+REROUTE_COPPER
+
+func _route_compatible(id: int, candidate: int) -> bool:
+	if id <= 0 or id >= nodes.size() or candidate < 0 or candidate >= id:
+		return false
+	var n: Dictionary = nodes[id]
+	if not is_processor(n.kind) or not _route_clean(id) or not _route_leaf(id) or candidate == n.parent or not _route_clean(n.parent) or not _route_clean(candidate) or _bridge_exists(id,candidate) or (nodes[candidate].pos-n.pos).length_squared() != 1:
+		return false
+	for job in jobs:
+		if job.target == id or job.worker == id:
+			return false
+	return true
+
+func _start_route_trial(id: int, candidate: int) -> bool:
+	if not route_trial.is_empty() or not neural_enabled or recovery_active or growth_mode == 3 or not _route_affordable() or route_cooldown.get(id,0) > tick or not _route_compatible(id,candidate):
+		return false
+	var old: int = nodes[id].parent
+	var members: Array = _route_members(id,old,candidate)
+	if members.size() > ROUTE_MAX_MEMBERS:
+		return false
+	var parents: Array = []
+	var kinds: Array = []
+	var baseline: Array = []
+	var tested: Array = []
+	for member in members:
+		if not _route_clean(member):
+			return false
+		parents.append(nodes[member].parent)
+		kinds.append(nodes[member].kind)
+		baseline.append(0.0)
+		tested.append(0.0)
+	route_trial = {"id":id,"old":old,"candidate":candidate,"phase":0,"samples":0,"members":members,"parents":parents,"kinds":kinds,"baseline":baseline,"tested":tested}
+	routes_started += 1
+	_log("Observing alternate power route #%d via #%d" % [id,candidate])
+	return true
+
+func _route_trial_valid() -> bool:
+	var trial: Dictionary = route_trial
+	if not _route_leaf(trial.id) or _route_members(trial.id,trial.old,trial.candidate) != trial.members:
+		return false
+	for i in range(trial.members.size()):
+		var member: int = trial.members[i]
+		var expected: int = trial.candidate if member == trial.id and trial.phase == 1 else trial.parents[i]
+		if not _route_clean(member) or nodes[member].parent != expected or nodes[member].kind != trial.kinds[i]:
+			return false
+	for job in jobs:
+		if job.target == trial.id or job.worker == trial.id:
+			return false
+	return true
+
+func _end_route_trial(result: String) -> void:
+	if route_trial.is_empty():
+		return
+	var trial: Dictionary = route_trial
+	var id: int = trial.id
+	if result == "retained":
+		routes_retained += 1
+		_log("Learned power route #%d via #%d retained" % [id,trial.candidate])
+	else:
+		# The original trace is reserved during the trial, so switching
+		# back requires no additional material. Never override a changed
+		# parent or abandon a working route for a failed original source.
+		if trial.phase == 1 and nodes[id].parent == trial.candidate and _route_clean(trial.old):
+			nodes[id].parent = trial.old
+			reroutes += 1
+		if result == "reversed":
+			routes_reversed += 1
+		else:
+			routes_interrupted += 1
+		_log("Power route #%d %s" % [id,result])
+	route_cooldown[id] = tick+ROUTE_RETRY
+	route_trial = {}
+
+func _adapt_power_routes(allow_growth: bool) -> void:
+	if not route_trial.is_empty():
+		if not neural_enabled or not allow_growth or growth_mode == 3 or recovery_active or not _route_trial_valid():
+			_end_route_trial("interrupted")
+			return
+		var trial: Dictionary = route_trial
+		var scores: Array = trial.baseline if trial.phase == 0 else trial.tested
+		for i in range(trial.members.size()):
+			scores[i] += _route_score(nodes[trial.members[i]])
+		trial.samples += 1
+		if trial.samples < ROUTE_WINDOW:
+			return
+		if trial.phase == 0:
+			if not _route_affordable() or _growth_supply(nodes[trial.candidate]) < maxf(_minimum_growth_supply(nodes[trial.id].kind),nodes[trial.id].energy+0.25):
+				_end_route_trial("interrupted")
+				return
+			bits -= REROUTE_BITS
+			stock[0] -= REROUTE_COPPER
+			nodes[trial.id].parent = trial.candidate
+			reroutes += 1
+			trial.phase = 1
+			trial.samples = 0
+			_log("Testing power route #%d via #%d" % [trial.id,trial.candidate])
+			return
+		var target_gain: float = 0.0
+		var aggregate_gain: float = 0.0
+		var collateral_ok: bool = true
+		for i in range(trial.members.size()):
+			var gain: float = (trial.tested[i]-trial.baseline[i])/float(ROUTE_WINDOW)
+			aggregate_gain += gain
+			if trial.members[i] == trial.id:
+				target_gain = gain
+			elif gain < -0.12:
+				collateral_ok = false
+		_end_route_trial("retained" if target_gain >= 0.06 and aggregate_gain > 0.03 and collateral_ok else "reversed")
+		return
+	if tick%ROUTE_INTERVAL != 0:
+		return
+	for id in route_cooldown.keys():
+		if route_cooldown[id] <= tick:
+			route_cooldown.erase(id)
+	if not allow_growth or not neural_enabled or recovery_active or growth_mode == 3 or not _route_affordable():
+		return
+	var start: int = posmod(floori(float(tick)/ROUTE_INTERVAL)*31,nodes.size())
+	var best_id: int = -1
+	var best_parent: int = -1
+	var best_gain: float = 0.35
+	for offset in range(mini(64,nodes.size())):
+		var n: Dictionary = nodes[(start+offset)%nodes.size()]
+		if n.id == 0 or not is_processor(n.kind) or n.retired or n.health <= 0.0 or n.isolated or n.infection != 0 or tick-n.born < ROUTE_WINDOW*2 or route_cooldown.get(n.id,0) > tick or (n.neural_pressure < 0.15 and n.energy >= 1.4) or not _route_leaf(n.id):
+			continue
+		for direction in DIRECTIONS:
+			var candidate: int = occupied.get(n.pos+direction,-1)
+			if not _route_compatible(n.id,candidate):
+				continue
+			var expected: float = _growth_supply(nodes[candidate])
+			var gain: float = expected-n.energy
+			if expected >= _minimum_growth_supply(n.kind) and gain > best_gain:
+				best_gain = gain
+				best_id = n.id
+				best_parent = candidate
+	if best_id >= 0:
+		_start_route_trial(best_id,best_parent)
 
 # Explicitly designate local frontier anchors. Observe completed ticks;
 # building a child extends that frontier, never rewires existing loads.
@@ -2132,6 +2321,7 @@ func _finish_step(allow_growth: bool) -> void:
 		for n in nodes:
 			if try_reroute(n.id,true):
 				break
+	_adapt_power_routes(allow_growth)
 	_adapt_bridges(allow_growth)
 	if tick % HISTORY_INTERVAL == 0:
 		_sample_history()
@@ -2400,6 +2590,8 @@ func _grow_frontier() -> void:
 func can_dismantle(id: int) -> bool:
 	if id <= 0 or id >= nodes.size() or nodes[id].retired:
 		return false
+	if not route_trial.is_empty() and id in [route_trial.id,route_trial.old,route_trial.candidate]:
+		return false
 	if hub_stock.has(id) and (_stock_count(hub_stock[id]) > 0 or _part_count(hub_parts[id]) > 0):
 		return false
 	for n in nodes:
@@ -2452,7 +2644,7 @@ func damage(id: int) -> void:
 func snapshot() -> Dictionary:
 	return {"version": VERSION, "seed": seed_value, "rng": rng.state, "tick": tick, "bits": bits,
 		"stock": stock.duplicate(), "nodes": nodes.duplicate(true), "deposits": deposits.duplicate(true),
-		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision, "growth_trials":growth_trials.duplicate(true), "growth_experience":growth_experience.duplicate(true), "growth_learning_enabled":growth_learning_enabled,"growth_mode":growth_mode,"demand_power_enabled":demand_power_enabled,"recovery_active":recovery_active,"recovery_wait":recovery_wait,"remote_rings":remote_rings.duplicate(),"remote_offsets":remote_offsets.duplicate(),"remote_units":remote_units.duplicate(),"remote_trips":remote_trips,"neural_enabled":neural_enabled,"neural_messages":neural_messages,"neural_relay_attempts":neural_relay_attempts,"neural_bridges":neural_bridges.duplicate(true),"neural_bridge_cooldown":neural_bridge_cooldown.duplicate(),"neural_bridges_built":neural_bridges_built,"neural_bridges_pruned":neural_bridges_pruned}
+		"events": events.duplicate(), "work": work_total, "repairs": repairs, "research": research.duplicate(), "inventory": inventory.duplicate(), "jobs": jobs.duplicate(true), "deep_deposits": deep_deposits.duplicate(true), "outbreak": outbreak.duplicate(), "history":history.duplicate(true), "prospected":prospect_total, "reroutes":reroutes, "extracted":extractor_total, "hub_stock":hub_stock.duplicate(true), "delivered":delivered_total, "hub_parts":hub_parts.duplicate(true), "returned":returned_total, "returned_parts":returned_parts, "hub_auto":hub_auto.duplicate(), "auto_orders":auto_orders, "local_mined":local_mined, "power_regions":power_regions.duplicate(true), "power_builds":power_builds, "mutation_enabled":mutation_enabled, "adaptive_care":adaptive_care, "mutations":mutation_total, "intensive":intensive_total, "sharing_enabled":sharing_enabled, "peer_sent":peer_sent, "peer_learned":peer_learned, "copper_drought":copper_drought, "emergency_surveys":emergency_surveys, "reclaimed_leaves":reclaimed_leaves, "withheld_bits":withheld_bits, "service_total":service_total, "diagnostic_surveys":diagnostic_surveys, "growth_decision":growth_decision, "growth_trials":growth_trials.duplicate(true), "growth_experience":growth_experience.duplicate(true), "growth_learning_enabled":growth_learning_enabled,"growth_mode":growth_mode,"demand_power_enabled":demand_power_enabled,"recovery_active":recovery_active,"recovery_wait":recovery_wait,"remote_rings":remote_rings.duplicate(),"remote_offsets":remote_offsets.duplicate(),"remote_units":remote_units.duplicate(),"remote_trips":remote_trips,"neural_enabled":neural_enabled,"neural_messages":neural_messages,"neural_relay_attempts":neural_relay_attempts,"neural_bridges":neural_bridges.duplicate(true),"neural_bridge_cooldown":neural_bridge_cooldown.duplicate(),"neural_bridges_built":neural_bridges_built,"neural_bridges_pruned":neural_bridges_pruned,"route_trial":route_trial.duplicate(true),"route_cooldown":route_cooldown.duplicate(),"routes_started":routes_started,"routes_retained":routes_retained,"routes_reversed":routes_reversed,"routes_interrupted":routes_interrupted}
 
 func restore(data: Dictionary) -> bool:
 	if step_pending:
@@ -2484,7 +2676,8 @@ func restore(data: Dictionary) -> bool:
 	var old_neural: bool = old_recovery or data.get("version") == 25
 	var old_bridges: bool = old_neural or data.get("version") == 26
 	var old_homeostasis: bool = old_bridges or data.get("version") == 27
-	if (not old_homeostasis and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_routes: bool = old_homeostasis or data.get("version") == 28
+	if (not old_routes and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -2997,6 +3190,56 @@ func restore(data: Dictionary) -> bool:
 		next_bridge_cooldown = data.neural_bridge_cooldown.duplicate()
 		next_bridges_built = data.neural_bridges_built
 		next_bridges_pruned = data.neural_bridges_pruned
+	var next_route_trial: Dictionary = {}
+	var next_route_cooldown: Dictionary = {}
+	var next_routes_started: int = 0
+	var next_routes_retained: int = 0
+	var next_routes_reversed: int = 0
+	var next_routes_interrupted: int = 0
+	if not old_routes:
+		for field in ["routes_started","routes_retained","routes_reversed","routes_interrupted"]:
+			if not data.get(field) is int or data[field] < 0:
+				return false
+		if not data.get("route_trial") is Dictionary or not data.get("route_cooldown") is Dictionary or data.route_cooldown.size() > 64:
+			return false
+		if data.routes_started != data.routes_retained+data.routes_reversed+data.routes_interrupted+int(not data.route_trial.is_empty()):
+			return false
+		next_routes_started = data.routes_started
+		next_routes_retained = data.routes_retained
+		next_routes_reversed = data.routes_reversed
+		next_routes_interrupted = data.routes_interrupted
+		for id in data.route_cooldown:
+			if not id is int or id <= 0 or id >= incoming.size() or not data.route_cooldown[id] is int or data.route_cooldown[id] < 0 or data.route_cooldown[id] > data.tick+ROUTE_RETRY:
+				return false
+		next_route_cooldown = data.route_cooldown.duplicate()
+		if not data.route_trial.is_empty():
+			var rt: Dictionary = data.route_trial
+			for field in ["id","old","candidate","phase","samples"]:
+				if not rt.get(field) is int or rt[field] < 0:
+					return false
+			if rt.id <= 0 or rt.id >= incoming.size() or rt.old >= rt.id or rt.candidate >= rt.id or rt.old == rt.candidate or rt.phase > 1 or rt.samples >= ROUTE_WINDOW:
+				return false
+			if incoming[rt.id].parent != (rt.old if rt.phase == 0 else rt.candidate) or (incoming[rt.id].pos-incoming[rt.old].pos).length_squared() != 1 or (incoming[rt.id].pos-incoming[rt.candidate].pos).length_squared() != 1:
+				return false
+			if not rt.get("members") is Array or rt.members.size() < 3 or rt.members.size() > ROUTE_MAX_MEMBERS or not rt.id in rt.members or not rt.old in rt.members or not rt.candidate in rt.members:
+				return false
+			for field in ["parents","kinds","baseline","tested"]:
+				if not rt.get(field) is Array or rt[field].size() != rt.members.size():
+					return false
+			var last_member: int = -1
+			for i in range(rt.members.size()):
+				var member = rt.members[i]
+				if not member is int or member <= last_member or member >= incoming.size() or not rt.parents[i] is int or rt.parents[i] < -1 or rt.parents[i] >= member or not rt.kinds[i] is String:
+					return false
+				if member == rt.id and rt.parents[i] != rt.old:
+					return false
+				last_member = member
+				for field in ["baseline","tested"]:
+					var score = rt[field][i]
+					var limit: int = (rt.samples if rt.phase == 0 else ROUTE_WINDOW) if field == "baseline" else (rt.samples if rt.phase == 1 else 0)
+					if not score is float or not is_finite(score) or score < 0.0 or score > float(limit)+0.00001:
+						return false
+			next_route_trial = rt.duplicate(true)
 	var next_recovery_active: bool = false
 	var next_recovery_wait: int = 0
 	var next_remote_rings: Array = [0,0,0]
@@ -3111,6 +3354,12 @@ func restore(data: Dictionary) -> bool:
 	neural_bridge_cooldown = next_bridge_cooldown
 	neural_bridges_built = next_bridges_built
 	neural_bridges_pruned = next_bridges_pruned
+	route_trial = next_route_trial
+	route_cooldown = next_route_cooldown
+	routes_started = next_routes_started
+	routes_retained = next_routes_retained
+	routes_reversed = next_routes_reversed
+	routes_interrupted = next_routes_interrupted
 	neural_pending.clear()
 	recovery_active = next_recovery_active
 	recovery_wait = next_recovery_wait

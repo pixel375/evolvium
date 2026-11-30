@@ -1445,6 +1445,10 @@ func _refresh() -> void:
 	details.text += "\nSignal checks: %d acknowledged / %d failed" % [model.signals_ok,model.signals_failed]
 	details.text += "\nNeural messages: %d · paid relay attempts %d" % [model.neural_messages,model.neural_relay_attempts]
 	details.text += "\nNeural paths: %d active · %d formed · %d pruned" % [model.neural_bridges.size(),model.neural_bridges_built,model.neural_bridges_pruned]
+	details.text += "\nPower experiments: %d started · %d retained · %d reversed · %d interrupted" % [model.routes_started,model.routes_retained,model.routes_reversed,model.routes_interrupted]
+	if not model.route_trial.is_empty():
+		var rt: Dictionary = model.route_trial
+		details.text += "\n#%d: %s %d/%d ticks" % [rt.id,"baseline" if rt.phase == 0 else "testing route",rt.samples,Model.ROUTE_WINDOW]
 	details.text += "\nDeployment observations: %d active" % model.growth_trials.size()
 	if tabs.current_tab == 3:
 		for kind in Model.COST:
@@ -1490,6 +1494,9 @@ func _refresh() -> void:
 			n.id,n.kind,n.health,n.heat,n.energy,model.tick-n.born,n.work,n.charge]
 		inspect.text += "\nNeural activity %.0f%% · demand %.0f%% · distress %.0f%%\nReceiver sensitivity %.0f%%" % [100.0*n.neural[0],100.0*n.neural[1],100.0*n.neural[2],100.0*n.neural_gain]
 		inspect.text += "\nPersistent need %.0f%% · stress memory %.0f%%" % [100.0*n.neural_pressure,100.0*n.neural_stress]
+		if not model.route_trial.is_empty() and model.route_trial.id == n.id:
+			var rt: Dictionary = model.route_trial
+			inspect.text += "\nPower experiment: #%d → #%d · %s %d/%d" % [rt.old,rt.candidate,"baseline" if rt.phase == 0 else "testing",rt.samples,Model.ROUTE_WINDOW]
 		for peer_id in model.neural_bridge_peers.get(n.id,[]):
 			var path_record: Dictionary = model.neural_bridges[model._bridge_key(n.id,peer_id)]
 			inspect.text += "\nAdaptive path #%d · strength %.0f%% · %s" % [peer_id,100.0*path_record.weight,"testing" if path_record.windows == 0 else "retained"]
@@ -1668,6 +1675,16 @@ func _draw() -> void:
 			draw_rect(Rect2(marker-Vector2(8,8),Vector2(16.0*ratio,16)),Color("#b58b4b"))
 			if detail:
 				draw_arc(marker,15.0,-PI/2.0,-PI/2.0+TAU*maxf(0.001,ratio),24,Color("#ffcf66"),2.0,true)
+	# A physical route being evaluated is marked distinctly from
+	# adaptive data links. The inactive alternative is a preview.
+	if overlay in [0,6] and not model.route_trial.is_empty():
+		var rt: Dictionary = model.route_trial
+		var route_point: Vector2 = Vector2(model.nodes[rt.id].pos)*CELL
+		var alternate: int = rt.candidate if rt.phase == 0 else rt.old
+		var alt_point: Vector2 = Vector2(model.nodes[alternate].pos)*CELL
+		if visible_rect.has_point(route_point) or visible_rect.has_point(alt_point):
+			draw_dashed_line(route_point,alt_point,Color("#ffa85c"),2.5,5.0)
+			draw_arc(route_point,20.0,0.0,TAU,24,Color("#ffa85c"),2.0,true)
 	# Lateral neural traces are real data-only connections; draw
 	# underneath chip artwork in both normal and neural views.
 	if model.neural_enabled and overlay in [0,6]:
@@ -1720,6 +1737,8 @@ func _draw() -> void:
 				if detail:
 					draw_line(q,p,color.darkened(0.5),4.0,true)
 				draw_line(q,p,color,1.8,detail)
+				if not model.route_trial.is_empty() and model.route_trial.id == n.id:
+					draw_line(q,p,Color("#ffa85c"),3.0,true)
 				if selected == n.id or selected == n.parent:
 					draw_line(q,p,Color("#e1b968"),2.3,true)
 				if chip_art and n.health > 0.0 and model.nodes[n.parent].health > 0.0:
