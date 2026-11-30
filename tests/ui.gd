@@ -36,6 +36,32 @@ func _click(control: Control, scroll: ScrollContainer = null) -> void:
 	await _mouse(point,MOUSE_BUTTON_LEFT,false)
 	await process_frame
 
+# Control global rectangles are already in logical viewport coordinates.
+# push_input(..., true) exercises the actual GUI event dispatch without
+# reapplying the window's stretch/letterbox transformation at 16:10.
+func _click_viewport(control: Control, scroll: ScrollContainer) -> void:
+	await process_frame
+	await process_frame
+	scroll.ensure_control_visible(control)
+	await process_frame
+	await process_frame
+	var point: Vector2 = control.get_global_rect().get_center()
+	check(control.is_visible_in_tree() and scroll.get_global_rect().has_point(point),"Monitor control is in visible scroll area")
+	var motion = InputEventMouseMotion.new()
+	motion.position = point
+	motion.global_position = point
+	root.push_input(motion,true)
+	await process_frame
+	for pressed in [true,false]:
+		var event = InputEventMouseButton.new()
+		event.position = point
+		event.global_position = point
+		event.button_index = MOUSE_BUTTON_LEFT
+		event.pressed = pressed
+		root.push_input(event,true)
+		await process_frame
+	await process_frame
+
 func _capture(name: String) -> void:
 	var path: String = OS.get_environment("EVOLVIUM_UI_CAPTURE")
 	if not path.is_empty():
@@ -241,13 +267,23 @@ func _run() -> void:
 	game.tabs.current_tab = 3
 	game._refresh()
 	var monitor_scroll: ScrollContainer = game.tabs.get_current_tab_control()
-	await _click(game.monitor_button,monitor_scroll)
-	check(not game.monitor_last_path.is_empty() and FileAccess.file_exists(game.monitor_last_path),"Real monitor export button writes report")
-	var report_data = JSON.parse_string(FileAccess.get_file_as_string(game.monitor_last_path))
-	check(report_data.state.nodes.size() == game.model.nodes.size() and report_data.runtime.slot == "Main","GUI report includes current organism")
-	await _click(game.monitor_auto_button,monitor_scroll)
-	check(game.monitor_auto and game.monitor_last_path.ends_with("-latest.json"),"Automatic monitor writes bounded latest report")
-	await _click(game.monitor_auto_button,monitor_scroll)
+	var focus: Control = root.gui_get_focus_owner()
+	if focus != null:
+		focus.release_focus()
+	await process_frame
+	await process_frame
+	monitor_scroll.scroll_vertical = 0
+	await process_frame
+	await _capture("system-monitor-before")
+	await _click_viewport(game.monitor_button,monitor_scroll)
+	var has_report: bool = not game.monitor_last_path.is_empty() and FileAccess.file_exists(game.monitor_last_path)
+	check(has_report,"Real monitor export button writes report: "+game.status.text+" / "+game.monitor_last_error)
+	if has_report:
+		var report_data = JSON.parse_string(FileAccess.get_file_as_string(game.monitor_last_path))
+		check(report_data is Dictionary and report_data.state.nodes.size() == game.model.nodes.size() and report_data.runtime.slot == "Main","GUI report includes current organism")
+	await _click_viewport(game.monitor_auto_button,monitor_scroll)
+	check(game.monitor_auto and game.monitor_last_path.ends_with("-latest.json") and FileAccess.file_exists(game.monitor_last_path),"Automatic monitor writes bounded latest report")
+	await _click_viewport(game.monitor_auto_button,monitor_scroll)
 	check(not game.monitor_auto,"Automatic monitor can be disabled")
 	await _capture("system-monitor")
 	print("Graphical input tests: ",failures," failures")

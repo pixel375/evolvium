@@ -115,3 +115,6 @@ Data → System Monitor manual full JSON export at completed tick, optional auto
 
 ### Monitor JSON regression correction
 8e2850b endurance passed, but Linux CI and player SteamOS launcher both reproduced three monitor assertions. The native expected arrays contain integer Variants, while Godot JSON parser produces float Variants for JSON numbers. Normalize expected arrays through JSON parsing rather than weakening the actual coordinate/deposit/stock checks. Added negative coordinate/order checks, exact large integer/seed/RNG checks and full normalized snapshot comparison. No exporter or simulation behavior changed; new CI pending.
+
+### Monitor graphical regression follow-up
+Exact e80e0e6 model suite passed all JSON checks and endurance passed, but graphical monitor click after 1280x800 resize failed to create report, then unguarded JSON read crashed. Use root.push_input(event,true) for logical-viewport mouse motion/press/release after Data tab layout settles, clear prior focus and scroll to top. This still exercises actual GUI dispatch, not signal emission. Guard file existence before parsing, include status/error in failure, capture pre/post monitor view and test real auto toggle. Suspected stretch/input coordinate mismatch, not independently proven. New CI pending; no native simulation/exporter/save changes.

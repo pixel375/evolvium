@@ -243,3 +243,7 @@ A persistent artificial technological organism, inspired by Conway's Game of Lif
 
 ### 2026-11-29 — P07 monitor export test regression
 - Exact 8e2850b Linux 46328889997 failed three monitor assertions (topology coordinates, finite veins, RNG/queue/stock); player SteamOS launcher screenshot reproduced identical failures and blocked replacement. Endurance 46328889996 passed. Cause inferred from Godot JSON numeric array comparison against native integer arrays. Normalize expected JSON arrays, retain exact values and add full-state roundtrip, negative coordinate, order and large integer checks. No save or simulation changes. New CI pending; verify graphical monitor export and native release before recommending update.
+
+### 2026-11-29 — P07 monitor graphical input regression
+- Verified e80e0e6 Linux 46330240981: model suite PASS (0 failures), graphical failed at real monitor button file existence then crashed parsing missing file; native export skipped. Endurance 46330240980 passed. Previous JSON numeric comparison fix verified. User reported build failure.
+- Corrected monitor GUI test to wait for Data layout and use logical-viewport actual mouse dispatch at 1280x800, clear prior focus, verify visible button, guard missing-file parse and report actual status; capture before/after. Suspected stretch conversion issue; exact cause not proven. New CI pending; no save or simulation changes. Do not claim green before exact workflow completes.
