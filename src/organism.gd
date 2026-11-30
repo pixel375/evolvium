@@ -271,7 +271,11 @@ func recovery_goal(material: int) -> int:
 	return [copper_target()+4+int(reserve/2),RECOVERY_SILICON+automatic_floor(1)+int(reserve/4),RECOVERY_ALUMINUM+automatic_floor(2)][material]
 
 func _critical_shortage() -> bool:
-	return stock[0] <= automatic_floor(0) or stock[1] < automatic_floor(1)+3 or stock[2] < automatic_floor(2)+2
+	# A reserve alone is not a usable construction budget. Mature
+	# worlds refill before a single normal recipe becomes unaffordable.
+	if _mature_reserve() > 0:
+		return stock[0] < automatic_floor(0)+5 or stock[1] < automatic_floor(1)+4 or stock[2] < automatic_floor(2)+3
+	return stock[0] <= automatic_floor(0) or stock[1] < 3 or stock[2] < 2
 
 func _recovery_ready() -> bool:
 	for material in range(3):

@@ -1523,6 +1523,9 @@ func _initialize() -> void:
 	mature_budget.stock[1] = mature_budget.recovery_goal(1)
 	mature_budget._update_recovery()
 	check(not mature_budget.recovery_active and mature_budget._can_autobuild("processor"),"Refill permits paid productive growth")
+	mature_budget.stock[0] = mature_budget.automatic_floor(0)+1
+	check(mature_budget._critical_shortage(),"Copper just above protected floor still triggers mature refill")
+	mature_budget.stock[0] = mature_budget.recovery_goal(0)
 	mature_budget.stock[1] = mature_budget.automatic_floor(1)+2
 	check(not mature_budget._can_autobuild("processor") and mature_budget.fabrication_blocker("processor").is_empty(),"Automatic spending preserves silicon for manual crafting")
 	# A known needed deposit, not a generic shortage, justifies an extractor.
