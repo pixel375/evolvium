@@ -1659,6 +1659,50 @@ func _initialize() -> void:
 	spontaneous.tick = Model.BRIDGE_INTERVAL
 	spontaneous._adapt_bridges(true)
 	check(spontaneous.neural_bridges_built == 1 and spontaneous._bridge_exists(1,3),"Autonomous search sprouts a complementary non-tree path")
+	# One chip may sustain two separate learned communication paths.
+	var mesh = Model.new(2631)
+	mesh._add(Vector2i.RIGHT,0,"processor")
+	mesh._add(Vector2i.DOWN,0,"collector")
+	mesh._add(Vector2i(1,1),2,"processor")
+	mesh._add(Vector2i(2,0),1,"collector")
+	mesh._add(Vector2i(2,1),4,"processor")
+	for component in mesh.nodes:
+		component.energy = 5.0
+	mesh.bits = 1000
+	mesh.stock[0] = 100
+	check(mesh._build_bridge(1,3) and mesh._build_bridge(3,5) and mesh._bridge_degree(3) == 2,"Two independent lateral paths on one chip")
+	mesh.nodes[3].neural = [1.0,0.0,0.0]
+	var mesh_targets: Dictionary = {}
+	for window_index in range(4):
+		mesh.tick = (window_index+1)*Model.NEURAL_RELAY_INTERVAL-3
+		mesh._neural_relay(mesh.nodes[3],100.0,0)
+		if not mesh.neural_pending.is_empty():
+			mesh_targets[mesh.neural_pending[0].y] = true
+		mesh.neural_pending.clear()
+	check(mesh_targets.size() == 2,"Processor rotates between both lateral paths")
+	var mesh_copy = Model.new(0)
+	check(mesh_copy.restore(mesh.snapshot()) and mesh_copy.neural_bridge_peers == mesh.neural_bridge_peers,"Multi-peer topology restores exactly")
+	mesh._prune_bridge(mesh._bridge_key(1,3))
+	check(mesh._bridge_degree(3) == 1 and mesh._bridge_exists(3,5),"Pruning one edge preserves the other")
+	var regulation = Model.new(2632)
+	regulation._add(Vector2i.RIGHT,0,"processor")
+	regulation.nodes[1].energy = 0.0
+	for pressure_sample in range(40):
+		regulation._neural_integrate(regulation.nodes[1])
+	check(regulation.nodes[1].neural_pressure > 0.8 and regulation.nodes[1].neural[1] > 0.8,"Persistent shortage accumulates demand memory")
+	regulation.nodes[1].energy = 10.0
+	regulation.nodes[1].tasks = [0,0]
+	for pressure_sample in range(80):
+		regulation._neural_integrate(regulation.nodes[1])
+	check(regulation.nodes[1].neural_pressure < 0.02 and regulation.nodes[1].neural[1] < 0.03,"Restored supply dissipates demand wave")
+	var regulation_copy = Model.new(0)
+	check(regulation_copy.restore(regulation.snapshot()) and regulation_copy.snapshot() == regulation.snapshot(),"Homeostatic memory restores exactly")
+	var v27_regulation = regulation.snapshot()
+	v27_regulation.version = 27
+	for component in v27_regulation.nodes:
+		component.erase("neural_pressure")
+		component.erase("neural_stress")
+	check(regulation_copy.restore(v27_regulation) and regulation_copy.nodes[1].neural_pressure == 0.0,"v27 migration initializes new memory")
 	var neural_bad = neural_world.snapshot()
 	neural_bad.nodes[1].neural[0] = 1.1
 	check(not restored.restore(neural_bad),"Reject invalid activation")

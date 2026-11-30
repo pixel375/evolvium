@@ -1,11 +1,15 @@
 extends RefCounted
 ## Pure simulation state. No scene tree, wall clock, or graphics dependencies.
 
-const VERSION = 27
+const VERSION = 28
 const BRIDGE_INTERVAL = 60
 const BRIDGE_WINDOW = 120
 const BRIDGE_RETRY = 600
-const BRIDGE_CAP = 64
+const BRIDGE_CAP = 256
+const BRIDGE_DEGREE = 2
+const BRIDGE_COOLDOWN_CAP = 512
+const NEURAL_PRESSURE_MEMORY = 0.92
+const NEURAL_STRESS_MEMORY = 0.96
 const BRIDGE_BITS = 4
 const BRIDGE_COPPER = 1
 # Three bounded recurrent channels: activity, need, distress.
@@ -203,7 +207,7 @@ var neural_pending: Array[Vector2i] = []
 var neural_enabled: bool = true
 var neural_messages: int = 0
 var neural_relay_attempts: int = 0
-# Independent, cyclic data-only edges. One extra edge per endpoint.
+# Independent, cyclic data-only edges. Bounded sorted peer lists.
 var neural_bridges: Dictionary = {}
 var neural_bridge_peers: Dictionary = {}
 var neural_bridge_cooldown: Dictionary = {}
@@ -235,7 +239,7 @@ func _add(pos: Vector2i, parent: int, kind: String) -> void:
 		"heat": 20.0, "energy": 0.0, "born": tick, "work": 0, "charge": 0.0,
 		"tasks": [0, 0], "completed": [0, 0], "policy": [0.0,0.0,0.0,0.0,0.0,0.0],
 		"trials": [0,0,0,0,0,0], "action": 1, "retired": false,
-		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0,0], "security_active": false, "cooling_active":false, "phenotype":0, "care_ticks":0, "care_memory":[0.0,0.0,0.0], "peer_mask":0, "signal_ok":0, "signal_failed":0, "signal_last_target":-1, "signal_last_tick":-1,"neural":[0.0,0.0,0.0],"neural_in":[0.0,0.0,0.0],"neural_gain":0.65,"neural_activity":0.0,"neural_last_target":-1,"neural_last_tick":-1})
+		"infection": 0, "infection_age": 0, "isolated": false, "treatment": 0, "immunity": [0,0,0], "security_active": false, "cooling_active":false, "phenotype":0, "care_ticks":0, "care_memory":[0.0,0.0,0.0], "peer_mask":0, "signal_ok":0, "signal_failed":0, "signal_last_target":-1, "signal_last_tick":-1,"neural":[0.0,0.0,0.0],"neural_in":[0.0,0.0,0.0],"neural_gain":0.65,"neural_activity":0.0,"neural_pressure":0.0,"neural_stress":0.0,"neural_last_target":-1,"neural_last_tick":-1})
 	# Inherit estimates, never the parent’s observation counts or completed work.
 	if parent >= 0 and is_processor(kind) and is_processor(nodes[parent].kind):
 		for i in range(6):
@@ -903,7 +907,7 @@ func _choose_action(n: Dictionary, remaining: float, adaptive: bool = true) -> i
 	# remain the primary policy. Distress inhibits expensive bursts.
 	var impulse: float = 0.0
 	if neural_enabled:
-		impulse = 0.2*n.neural[0]+0.15*n.neural[1]-0.45*n.neural[2]
+		impulse = 0.2*n.neural[0]+0.20*n.neural[1]-0.45*n.neural[2]-0.25*n.neural_stress
 	var best_score: float = n.policy[context+best]+impulse*float(best)
 	if n.policy[context] > best_score:
 		best = 0
@@ -977,6 +981,8 @@ func _reset_neural(n: Dictionary) -> void:
 	n.neural_in = [0.0,0.0,0.0]
 	n.neural_gain = 0.65
 	n.neural_activity = 0.0
+	n.neural_pressure = 0.0
+	n.neural_stress = 0.0
 	n.neural_last_target = -1
 	n.neural_last_tick = -1
 
@@ -997,7 +1003,10 @@ func _neural_integrate(n: Dictionary) -> void:
 	if not neural_enabled or n.retired or n.health <= 0.0:
 		return
 	var activity: float = n.neural_activity
-	var demand: float = clampf((1.0-n.energy),0.0,1.0)
+	# Local demand reflects actual minimum operating supply, not just
+	# arbitrary absolute power; a queued processor can need more.
+	var minimum: float = maxf(0.35,_minimum_growth_supply(n.kind)) if n.kind != "core" else 1.0
+	var demand: float = clampf(1.0-n.energy/minimum,0.0,1.0)
 	if is_processor(n.kind):
 		demand = maxf(demand,float(n.tasks[0]+n.tasks[1])/float(2*TASK_CAP))
 	if order_workers.has(n.id):
@@ -1018,9 +1027,15 @@ func _neural_integrate(n: Dictionary) -> void:
 	if not n.isolated and incoming[1] > 0.01:
 		var aligned: float = clampf(1.0-absf(incoming[1]-demand),NEURAL_GAIN_MIN,NEURAL_GAIN_MAX)
 		n.neural_gain = lerpf(n.neural_gain,aligned,0.02)
+	# Slow homeostatic memory distinguishes persistent need from a
+	# momentary fluctuation. Received demand remains attenuated, and
+	# healthy local conditions allow the memory to decay.
+	n.neural_pressure = lerpf(n.neural_pressure,demand,1.0-NEURAL_PRESSURE_MEMORY)
+	n.neural_stress = lerpf(n.neural_stress,alarm,1.0-NEURAL_STRESS_MEMORY)
+	var regional_need: float = incoming[1]*n.neural_gain
 	activation[0] = lerpf(activation[0],maxf(activity,incoming[0]*n.neural_gain),1.0-NEURAL_MEMORY)
-	activation[1] = lerpf(activation[1],maxf(demand,incoming[1]*n.neural_gain),1.0-NEURAL_MEMORY)
-	activation[2] = lerpf(activation[2],maxf(alarm,incoming[2]*n.neural_gain),1.0-NEURAL_MEMORY)
+	activation[1] = lerpf(activation[1],maxf(maxf(demand,n.neural_pressure*0.8),regional_need),1.0-NEURAL_MEMORY)
+	activation[2] = lerpf(activation[2],maxf(maxf(alarm,n.neural_stress*0.8),incoming[2]*n.neural_gain),1.0-NEURAL_MEMORY)
 	incoming[0] = 0.0
 	incoming[1] = 0.0
 	incoming[2] = 0.0
@@ -1034,11 +1049,28 @@ func _bridge_eligible(a: Dictionary, b: Dictionary) -> bool:
 func _bridge_usable(a: Dictionary, b: Dictionary) -> bool:
 	return _bridge_eligible(a,b) and not a.isolated and not b.isolated and a.energy >= SIGNAL_MIN_POWER and b.energy >= SIGNAL_MIN_POWER
 
+func _bridge_degree(id: int) -> int:
+	return neural_bridge_peers.get(id,[]).size()
+
 func _bridge_exists(a: int, b: int) -> bool:
-	return neural_bridge_peers.get(a,-1) == b
+	return b in neural_bridge_peers.get(a,[])
+
+func _bridge_add_peer(index: Dictionary, a: int, b: int) -> void:
+	var peers: Array = index.get(a,[])
+	peers.append(b)
+	peers.sort()
+	index[a] = peers
+
+func _bridge_remove_peer(a: int, b: int) -> void:
+	var peers: Array = neural_bridge_peers.get(a,[])
+	peers.erase(b)
+	if peers.is_empty():
+		neural_bridge_peers.erase(a)
+	else:
+		neural_bridge_peers[a] = peers
 
 func _build_bridge(a: int, b: int) -> bool:
-	if not neural_enabled or recovery_active or growth_mode == 3 or a < 0 or b < 0 or a >= nodes.size() or b >= nodes.size() or neural_bridges.size() >= BRIDGE_CAP or neural_bridge_peers.has(a) or neural_bridge_peers.has(b):
+	if not neural_enabled or recovery_active or growth_mode == 3 or a < 0 or b < 0 or a >= nodes.size() or b >= nodes.size() or neural_bridges.size() >= BRIDGE_CAP or _bridge_degree(a) >= BRIDGE_DEGREE or _bridge_degree(b) >= BRIDGE_DEGREE or _bridge_exists(a,b):
 		return false
 	var key: Vector2i = _bridge_key(a,b)
 	if neural_bridge_cooldown.get(key,0) > tick or not _bridge_usable(nodes[a],nodes[b]) or nodes[a].infection != 0 or nodes[b].infection != 0:
@@ -1048,16 +1080,24 @@ func _build_bridge(a: int, b: int) -> bool:
 	bits -= BRIDGE_BITS
 	stock[0] -= BRIDGE_COPPER
 	neural_bridges[key] = {"since":tick,"attempts":0,"delivered":0,"utility":0.0,"weight":0.6,"windows":0}
-	neural_bridge_peers[a] = b
-	neural_bridge_peers[b] = a
+	_bridge_add_peer(neural_bridge_peers,a,b)
+	_bridge_add_peer(neural_bridge_peers,b,a)
 	neural_bridges_built += 1
 	_log("Neural sprout #%d ↔ #%d" % [a,b])
 	return true
 
 func _prune_bridge(key: Vector2i) -> void:
 	neural_bridges.erase(key)
-	neural_bridge_peers.erase(key.x)
-	neural_bridge_peers.erase(key.y)
+	_bridge_remove_peer(key.x,key.y)
+	_bridge_remove_peer(key.y,key.x)
+	# Bound saved rejected-pair history even if a mass failure prunes
+	# many paths at once. Drop the earliest expiring entry first.
+	if neural_bridge_cooldown.size() >= BRIDGE_COOLDOWN_CAP and not neural_bridge_cooldown.has(key):
+		var oldest = neural_bridge_cooldown.keys()[0]
+		for rejected in neural_bridge_cooldown:
+			if neural_bridge_cooldown[rejected] < neural_bridge_cooldown[oldest]:
+				oldest = rejected
+		neural_bridge_cooldown.erase(oldest)
 	neural_bridge_cooldown[key] = tick+BRIDGE_RETRY
 	neural_bridges_pruned += 1
 	_log("Neural path pruned #%d ↔ #%d" % [key.x,key.y])
@@ -1090,7 +1130,7 @@ func _adapt_bridges(allow_growth: bool) -> void:
 	for key in neural_bridge_cooldown.keys():
 		if neural_bridge_cooldown[key] <= tick:
 			neural_bridge_cooldown.erase(key)
-	if not allow_growth or recovery_active or growth_mode == 3 or neural_bridges.size() >= mini(BRIDGE_CAP,maxi(1,nodes.size()/8)) or stock[0] < automatic_floor(0)+BRIDGE_COPPER or bits < REPAIR_BITS+BRIDGE_BITS:
+	if not allow_growth or recovery_active or growth_mode == 3 or neural_bridges.size() >= mini(BRIDGE_CAP,maxi(1,nodes.size()/5)) or stock[0] < automatic_floor(0)+BRIDGE_COPPER or bits < REPAIR_BITS+BRIDGE_BITS:
 		return
 	var start: int = posmod(floori(float(tick)/BRIDGE_INTERVAL)*17,nodes.size())
 	var best_a: int = -1
@@ -1098,11 +1138,11 @@ func _adapt_bridges(allow_growth: bool) -> void:
 	var best_score: float = 0.05
 	for offset in range(mini(48,nodes.size())):
 		var a: Dictionary = nodes[(start+offset)%nodes.size()]
-		if a.retired or a.health <= 0.0 or a.isolated or a.infection != 0 or a.energy < SIGNAL_MIN_POWER or neural_bridge_peers.has(a.id):
+		if a.retired or a.health <= 0.0 or a.isolated or a.infection != 0 or a.energy < SIGNAL_MIN_POWER or _bridge_degree(a.id) >= BRIDGE_DEGREE:
 			continue
 		for direction in DIRECTIONS:
 			var id: int = occupied.get(a.pos+direction,-1)
-			if id < 0 or neural_bridge_peers.has(id):
+			if id < 0 or _bridge_degree(id) >= BRIDGE_DEGREE or _bridge_exists(a.id,id):
 				continue
 			var b: Dictionary = nodes[id]
 			if b.infection != 0 or not _bridge_usable(a,b) or neural_bridge_cooldown.get(_bridge_key(a.id,id),0) > tick:
@@ -1144,16 +1184,25 @@ func _neural_deliver(sender: Dictionary, target: Dictionary) -> void:
 func _neural_relay(n: Dictionary, remaining: float, children: int) -> float:
 	if not neural_enabled or n.isolated or (tick+n.id)%NEURAL_RELAY_INTERVAL != 0:
 		return 0.0
-	var bridge_peer: int = neural_bridge_peers.get(n.id,-1)
-	if is_processor(n.kind) and bridge_peer < 0:
+	var peers: Array = neural_bridge_peers.get(n.id,[])
+	if is_processor(n.kind) and peers.is_empty():
 		return 0.0
 	if remaining < NEURAL_RELAY_ENERGY+float(children)*GROWTH_MIN_LINK/LINK_EFFICIENCY or maxf(n.neural[0],maxf(n.neural[1],n.neural[2])) < 0.05:
 		return 0.0
 	var target: int = -1
-	if bridge_peer >= 0 and (is_processor(n.kind) or floori(float(tick+n.id)/NEURAL_RELAY_INTERVAL)%2 == 0) and _bridge_usable(n,nodes[bridge_peer]):
-		target = bridge_peer
-		neural_bridges[_bridge_key(n.id,target)].attempts += 1
-	elif not is_processor(n.kind):
+	var window: int = floori(float(tick+n.id)/NEURAL_RELAY_INTERVAL)
+	# Processors use their extra relay for lateral paths. Support
+	# chips alternate lateral and tree communication. Divide the
+	# support window by two so two peers cannot alias the cadence.
+	if not peers.is_empty() and (is_processor(n.kind) or window%2 == 0):
+		var start: int = posmod(window if is_processor(n.kind) else floori(float(window)/2.0),peers.size())
+		for offset in range(peers.size()):
+			var peer: int = peers[(start+offset)%peers.size()]
+			if _bridge_usable(n,nodes[peer]):
+				target = peer
+				neural_bridges[_bridge_key(n.id,target)].attempts += 1
+				break
+	if target < 0 and not is_processor(n.kind):
 		target = _neural_relay_target(n)
 	if target < 0:
 		return 0.0
@@ -1164,7 +1213,12 @@ func _neural_relay(n: Dictionary, remaining: float, children: int) -> float:
 func _neural_relay_target(n: Dictionary) -> int:
 	# Relay ticks are eight apart; tick modulo four alone always
 	# selects the same direction. Rotate by relay window instead.
-	var start: int = posmod(floori(float(tick+n.id)/NEURAL_RELAY_INTERVAL),4)
+	var window: int = floori(float(tick+n.id)/NEURAL_RELAY_INTERVAL)
+	# Periodic upstream request helps a persistently strained region
+	# notify its supplier without replacing the normal rotation.
+	if n.parent >= 0 and window%4 == 1 and n.neural_pressure > 0.55 and not nodes[n.parent].isolated and nodes[n.parent].health > 0.0 and not nodes[n.parent].retired:
+		return n.parent
+	var start: int = posmod(window,4)
 	for offset in range(4):
 		var id: int = occupied.get(n.pos+DIRECTIONS[(start+offset)%4],-1)
 		if id < 0:
@@ -1180,6 +1234,10 @@ func neural_recent(from_id: int, to_id: int) -> bool:
 	return neural_enabled and n.neural_last_target == to_id and n.neural_last_tick >= 0 and tick-n.neural_last_tick <= 2 and not n.retired and n.health > 0.0 and not n.isolated and not peer.retired and peer.health > 0.0 and not peer.isolated and (peer.parent == from_id or n.parent == to_id or (_bridge_exists(from_id,to_id) and _bridge_eligible(n,peer)))
 
 func _signal_target(n: Dictionary) -> int:
+	# A paid processor packet periodically carries persistent need
+	# upstream, allowing demand waves to influence earlier branches.
+	if neural_enabled and n.parent >= 0 and (tick+n.id)%4 == 0 and n.neural_pressure > 0.55 and not nodes[n.parent].isolated and not nodes[n.parent].retired and nodes[n.parent].health > 0.0:
+		return n.parent
 	var start: int = posmod(tick+n.id,4)
 	for offset in range(4):
 		var id: int = occupied.get(n.pos+DIRECTIONS[(start+offset)%4],-1)
@@ -1509,7 +1567,7 @@ func _power_weight(id: int) -> float:
 		weight += 0.75
 	if neural_enabled:
 		# Bounded regional feedback; the equal-share floor remains intact.
-		weight += 0.75*n.neural[1]+0.35*n.neural[2]
+		weight += 1.15*n.neural[1]+0.45*n.neural_pressure+0.35*n.neural[2]
 	if n.kind == "collector" or (n.kind == "generator" and generator_output(n.pos) > 0.0):
 		weight *= 0.65
 	return maxf(0.5,weight)
@@ -2233,7 +2291,9 @@ func _growth_candidate(parent: Dictionary, pos: Vector2i) -> Dictionary:
 		score -= 0.5 if not known.is_empty() and known[1] == 0 else 0.0
 		score += growth_prior(kind)
 		if neural_enabled:
-			score += 0.4*parent.neural[0]-0.6*parent.neural[2]
+			score += 0.4*parent.neural[0]-0.6*parent.neural[2]-0.4*parent.neural_pressure
+			if kind in ["cooler","generator","collector"]:
+				score += 0.5*parent.neural_pressure+0.4*parent.neural_stress
 		return {"parent":parent.id,"pos":pos,"kind":kind,"score":score,"reason":reason}
 	return {}
 
@@ -2417,7 +2477,8 @@ func restore(data: Dictionary) -> bool:
 	var old_recovery: bool = old_distribution or data.get("version") == 24
 	var old_neural: bool = old_recovery or data.get("version") == 25
 	var old_bridges: bool = old_neural or data.get("version") == 26
-	if (not old_bridges and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
+	var old_homeostasis: bool = old_bridges or data.get("version") == 27
+	if (not old_homeostasis and data.get("version") != VERSION) or not data.get("nodes") is Array or not data.get("stock") is Array:
 		return false
 	var incoming: Array = data.nodes.duplicate(true)
 	if incoming.is_empty() or data.stock.size() != (3 if old_resources else MATERIALS.size()):
@@ -2534,6 +2595,12 @@ func restore(data: Dictionary) -> bool:
 			n.security_active = false
 		if old_neural:
 			_reset_neural(n)
+		if old_homeostasis:
+			n.neural_pressure = 0.0
+			n.neural_stress = 0.0
+		for field in ["neural_pressure","neural_stress"]:
+			if not n.get(field) is float or not is_finite(n[field]) or n[field] < 0.0 or n[field] > 1.0:
+				return false
 		for field in ["neural","neural_in"]:
 			if not n.get(field) is Array or n[field].size() != 3:
 				return false
@@ -2893,7 +2960,7 @@ func restore(data: Dictionary) -> bool:
 	var next_bridges_built: int = 0
 	var next_bridges_pruned: int = 0
 	if not old_bridges:
-		if not data.get("neural_bridges") is Dictionary or data.neural_bridges.size() > BRIDGE_CAP or not data.get("neural_bridge_cooldown") is Dictionary or data.neural_bridge_cooldown.size() > BRIDGE_CAP+32:
+		if not data.get("neural_bridges") is Dictionary or data.neural_bridges.size() > BRIDGE_CAP or not data.get("neural_bridge_cooldown") is Dictionary or data.neural_bridge_cooldown.size() > BRIDGE_COOLDOWN_CAP:
 			return false
 		for field in ["neural_bridges_built","neural_bridges_pruned"]:
 			if not data.get(field) is int or data[field] < 0:
@@ -2901,7 +2968,7 @@ func restore(data: Dictionary) -> bool:
 		if data.neural_bridges_built-data.neural_bridges_pruned != data.neural_bridges.size():
 			return false
 		for key in data.neural_bridges:
-			if not key is Vector2i or key.x < 0 or key.y <= key.x or key.y >= incoming.size() or next_bridge_peers.has(key.x) or next_bridge_peers.has(key.y):
+			if not key is Vector2i or key.x < 0 or key.y <= key.x or key.y >= incoming.size() or next_bridge_peers.get(key.x,[]).size() >= BRIDGE_DEGREE or next_bridge_peers.get(key.y,[]).size() >= BRIDGE_DEGREE:
 				return false
 			if (incoming[key.x].pos-incoming[key.y].pos).length_squared() != 1:
 				return false
@@ -2916,8 +2983,8 @@ func restore(data: Dictionary) -> bool:
 			if not record.get("weight") is float or not is_finite(record.weight) or record.weight < 0.35 or record.weight > 1.0 or not record.get("utility") is float or not is_finite(record.utility) or record.utility < 0.0 or record.utility > float(record.delivered):
 				return false
 			next_bridges[key] = record.duplicate()
-			next_bridge_peers[key.x] = key.y
-			next_bridge_peers[key.y] = key.x
+			_bridge_add_peer(next_bridge_peers,key.x,key.y)
+			_bridge_add_peer(next_bridge_peers,key.y,key.x)
 		for key in data.neural_bridge_cooldown:
 			if not key is Vector2i or key.x < 0 or key.y <= key.x or key.y >= incoming.size() or not data.neural_bridge_cooldown[key] is int or data.neural_bridge_cooldown[key] < 0 or data.neural_bridge_cooldown[key] > data.tick+BRIDGE_RETRY:
 				return false

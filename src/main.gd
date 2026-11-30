@@ -64,6 +64,8 @@ var tick_cpu_us: int = 0
 var render_elapsed: float = 0.0
 var draw_ms: float = 0.0
 var drawn_items: int = 0
+var neural_art_drawn: int = 0
+var neural_glow_texture: Texture2D
 var overview_mode: bool = false
 var dock: PanelContainer
 var tabs: TabContainer
@@ -1487,8 +1489,8 @@ func _refresh() -> void:
 		inspect.text = "#%d %s | Health %.0f%% | Heat %.1f | Supply %.2f\nAge %d ticks | Work %d | Charge %.1f" % [
 			n.id,n.kind,n.health,n.heat,n.energy,model.tick-n.born,n.work,n.charge]
 		inspect.text += "\nNeural activity %.0f%% · demand %.0f%% · distress %.0f%%\nReceiver sensitivity %.0f%%" % [100.0*n.neural[0],100.0*n.neural[1],100.0*n.neural[2],100.0*n.neural_gain]
-		if model.neural_bridge_peers.has(n.id):
-			var peer_id: int = model.neural_bridge_peers[n.id]
+		inspect.text += "\nPersistent need %.0f%% · stress memory %.0f%%" % [100.0*n.neural_pressure,100.0*n.neural_stress]
+		for peer_id in model.neural_bridge_peers.get(n.id,[]):
 			var path_record: Dictionary = model.neural_bridges[model._bridge_key(n.id,peer_id)]
 			inspect.text += "\nAdaptive path #%d · strength %.0f%% · %s" % [peer_id,100.0*path_record.weight,"testing" if path_record.windows == 0 else "retained"]
 		inspect.text += "\n%s%s | Immune memory P:%d T:%d S:%d" % [Model.INFECTION_NAMES[n.infection]," / quarantined" if n.isolated else "",n.immunity[0],n.immunity[1],n.immunity[2]]
@@ -1622,6 +1624,7 @@ func _draw() -> void:
 	var visible_rect = Rect2(camera.position-half,half*2.0)
 	var start: int = Time.get_ticks_usec()
 	drawn_items = 0
+	neural_art_drawn = 0
 	if camera.zoom.x >= 0.6:
 		_draw_board_grid(visible_rect)
 	# Expand by a cell so cardinal links entering the view are included.
@@ -1685,7 +1688,7 @@ func _draw() -> void:
 				trace_color = Color("#53435f")
 			else:
 				trace_color = trace_color.darkened(0.35*(1.0-record.weight))
-			draw_line(p1,p2,trace_color,2.6,true)
+			draw_line(p1,p2,trace_color,1.6+2.0*record.weight,true)
 			if pulse_a or pulse_b:
 				var phase: float = fmod(elapsed*1.2,1.0)
 				if pulse_a:
@@ -1714,9 +1717,9 @@ func _draw() -> void:
 				if chip_art and n.health > 0.0 and model.nodes[n.parent].health > 0.0:
 					var phase: float = fmod(elapsed*0.7+float(n.id)*0.17,1.0)
 					if (forward if overlay == 6 else model.signal_recent(n.parent,n.id)):
-						draw_circle(q.lerp(p,phase),2.1,Color("#86ffeb"))
+						draw_circle(q.lerp(p,phase),2.1,_neural_color(model.nodes[n.parent]).lightened(0.25) if overlay == 6 else Color("#86ffeb"))
 					if (backward if overlay == 6 else model.signal_recent(n.id,n.parent)):
-						draw_circle(p.lerp(q,phase),2.1,Color("#a5b4ff"))
+						draw_circle(p.lerp(q,phase),2.1,_neural_color(n).lightened(0.25) if overlay == 6 else Color("#a5b4ff"))
 		if not visible_rect.has_point(p):
 			continue
 		drawn_items += 1
@@ -1753,7 +1756,9 @@ func _draw() -> void:
 			color = Color("#8c3c42")
 		var size: float = 30.0 if n.kind == "core" else 19.0
 		var rect = Rect2(p-Vector2.ONE*size/2.0,Vector2.ONE*size)
-		if detail and overlay == 0:
+		if overlay == 6 and chip_art:
+			_draw_neural_chip(n,p,color)
+		elif detail and overlay == 0:
 			_draw_chip(n,p,rect,color)
 		elif chip_art and overlay == 0:
 			# Cached artwork remains legible in mature worlds without
@@ -1768,7 +1773,7 @@ func _draw() -> void:
 			draw_rect(rect,color,false,1.4)
 		else:
 			draw_rect(rect,color.darkened(0.55) if overlay == 0 and n.health > 0.0 and n.energy < 0.1 else color)
-		if detail and overlay != 0:
+		if detail and overlay != 0 and overlay != 6:
 			draw_rect(rect.grow(-3.0),color.darkened(0.50))
 			if camera.zoom.x >= 0.6:
 				for pin in [-1,0,1]:
@@ -1785,9 +1790,38 @@ func _draw() -> void:
 
 	draw_ms = float(Time.get_ticks_usec()-start)/1000.0
 
+func _neural_glow() -> Texture2D:
+	if neural_glow_texture == null:
+		var image: Image = Image.create(48,48,false,Image.FORMAT_RGBA8)
+		for y in range(48):
+			for x in range(48):
+				var radius: float = Vector2(float(x)-23.5,float(y)-23.5).length()/23.5
+				var alpha: float = pow(maxf(0.0,1.0-radius),1.6)
+				image.set_pixel(x,y,Color(1.0,1.0,1.0,alpha))
+		neural_glow_texture = ImageTexture.create_from_image(image)
+	return neural_glow_texture
+
+func _draw_neural_chip(n: Dictionary, p: Vector2, tint: Color) -> void:
+	# The halo is driven by real activation; cached component art is
+	# kept intact even when hundreds of components are visible.
+	var intensity: float = maxf(n.neural[1],maxf(n.neural[0]*0.65,n.neural[2]))
+	if n.health > 0.0 and intensity > 0.04:
+		var glow_size: float = 44.0+38.0*intensity
+		var glow_color: Color = tint
+		glow_color.a = 0.25+0.65*intensity
+		draw_texture_rect(_neural_glow(),Rect2(p-Vector2.ONE*glow_size/2.0,Vector2.ONE*glow_size),false,glow_color)
+	var art_size: float = 38.0 if n.kind == "core" else 32.0
+	var art_tint: Color = Color.WHITE if n.health > 0.0 and n.energy >= 0.1 else Color(0.55,0.55,0.55)
+	if n.health <= 0.0:
+		art_tint = Color(1.0,0.4,0.4)
+	draw_texture_rect(Items.texture(n.kind),Rect2(p-Vector2.ONE*art_size/2.0,Vector2.ONE*art_size),false,art_tint)
+	if n.health > 0.0 and intensity > 0.2:
+		draw_rect(Rect2(p-Vector2.ONE*11.0,Vector2.ONE*22.0),tint,false,1.5)
+	neural_art_drawn += 1
+
 func _neural_color(n: Dictionary) -> Color:
 	var color = Color("#24363f").lerp(Color("#63f5d2"),n.neural[0])
-	color = color.lerp(Color("#f7c46a"),n.neural[1])
+	color = color.lerp(Color("#ffce53"),n.neural[1])
 	return color.lerp(Color("#e97bdc"),n.neural[2])
 
 # Subtle board vias are drawn only at close zoom, with bounded visible

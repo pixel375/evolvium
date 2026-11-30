@@ -293,6 +293,12 @@ func _run() -> void:
 	await process_frame
 	check(game.overlay_legend.text.contains("distress") and game.inspect.text.contains("Neural activity"),"Neural overlay and inspector use simulation state")
 	await _capture("neural")
+	game.camera.zoom = Vector2.ONE*0.36
+	game.queue_redraw()
+	await process_frame
+	await process_frame
+	check(game.neural_art_drawn > 0,"Neural view retains component art at medium zoom")
+	await _capture("neural-medium-zoom")
 	game.overlay = 0
 	game.camera.zoom = Vector2.ONE*0.36
 	game.queue_redraw()
