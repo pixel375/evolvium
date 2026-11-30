@@ -1647,6 +1647,18 @@ func _initialize() -> void:
 	plastic.tick += Model.BRIDGE_WINDOW
 	plastic._adapt_bridges(false)
 	check(plastic.neural_bridges.is_empty() and plastic.neural_bridges_pruned == 1 and not plastic._build_bridge(1,3),"Idle path pruned and rejected pair cooldown enforced")
+	var spontaneous = Model.new(2630)
+	spontaneous._add(Vector2i.RIGHT,0,"processor")
+	spontaneous._add(Vector2i.DOWN,0,"collector")
+	spontaneous._add(Vector2i(1,1),2,"processor")
+	for component in spontaneous.nodes:
+		component.energy = 5.0
+	spontaneous.nodes[1].neural = [1.0,0.0,0.0]
+	spontaneous.stock[0] = 100
+	spontaneous.bits = 1000
+	spontaneous.tick = Model.BRIDGE_INTERVAL
+	spontaneous._adapt_bridges(true)
+	check(spontaneous.neural_bridges_built == 1 and spontaneous._bridge_exists(1,3),"Autonomous search sprouts a complementary non-tree path")
 	var neural_bad = neural_world.snapshot()
 	neural_bad.nodes[1].neural[0] = 1.1
 	check(not restored.restore(neural_bad),"Reject invalid activation")

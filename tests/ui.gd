@@ -296,7 +296,7 @@ func _run() -> void:
 	game.overlay = 0
 	game.camera.zoom = Vector2.ONE*0.36
 	game.queue_redraw()
-	await get_tree().process_frame
+	await process_frame
 	await _capture("circuit-medium-zoom")
 	game.overlay = 6
 	game.camera.zoom = Vector2.ONE
