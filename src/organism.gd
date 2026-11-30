@@ -990,6 +990,11 @@ func _neural_integrate(n: Dictionary) -> void:
 		alarm = 1.0
 	var incoming: Array = n.neural_in
 	var activation: Array = n.neural
+	# Quarantine may start between delivery and next-tick integration.
+	if n.isolated:
+		incoming[0] = 0.0
+		incoming[1] = 0.0
+		incoming[2] = 0.0
 	# Adapt receiver sensitivity to whether received demand predicts
 	# the receiver's own observed workload. This is a local heuristic,
 	# not backpropagation or a claim of general intelligence.
@@ -1021,16 +1026,30 @@ func _neural_relay(n: Dictionary, remaining: float, children: int) -> float:
 		return 0.0
 	if remaining < NEURAL_RELAY_ENERGY+float(children)*GROWTH_MIN_LINK/LINK_EFFICIENCY or maxf(n.neural[0],maxf(n.neural[1],n.neural[2])) < 0.05:
 		return 0.0
-	var target: int = _signal_target(n)
+	var target: int = _neural_relay_target(n)
 	if target < 0:
 		return 0.0
 	neural_pending.append(Vector2i(n.id,target))
 	neural_relay_attempts += 1
 	return NEURAL_RELAY_ENERGY
 
+func _neural_relay_target(n: Dictionary) -> int:
+	# Relay ticks are eight apart; tick modulo four alone always
+	# selects the same direction. Rotate by relay window instead.
+	var start: int = posmod(floori(float(tick+n.id)/NEURAL_RELAY_INTERVAL),4)
+	for offset in range(4):
+		var id: int = occupied.get(n.pos+DIRECTIONS[(start+offset)%4],-1)
+		if id < 0:
+			continue
+		var peer: Dictionary = nodes[id]
+		if peer.health > 0.0 and not peer.retired and not peer.isolated and (peer.parent == n.id or n.parent == id):
+			return id
+	return -1
+
 func neural_recent(from_id: int, to_id: int) -> bool:
 	var n: Dictionary = nodes[from_id]
-	return neural_enabled and n.neural_last_target == to_id and n.neural_last_tick >= 0 and tick-n.neural_last_tick <= 2 and not n.retired and n.health > 0.0
+	var peer: Dictionary = nodes[to_id]
+	return neural_enabled and n.neural_last_target == to_id and n.neural_last_tick >= 0 and tick-n.neural_last_tick <= 2 and not n.retired and n.health > 0.0 and not n.isolated and not peer.retired and peer.health > 0.0 and not peer.isolated and (peer.parent == from_id or n.parent == to_id)
 
 func _signal_target(n: Dictionary) -> int:
 	var start: int = posmod(tick+n.id,4)

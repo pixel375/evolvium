@@ -1581,6 +1581,31 @@ func _initialize() -> void:
 	var messages_before: int = wave.neural_messages
 	wave._neural_deliver(wave.nodes[0],wave.nodes[1])
 	check(wave.neural_messages == messages_before,"Isolation blocks neural transmission")
+	# An inbox delivered before quarantine must not be integrated after it.
+	wave.nodes[1].neural = [0.0,0.0,0.0]
+	wave.nodes[1].neural_in = [1.0,0.0,1.0]
+	wave.nodes[1].neural_activity = 0.0
+	wave._neural_integrate(wave.nodes[1])
+	check(wave.nodes[1].neural[0] == 0.0 and wave.nodes[1].neural[2] == 0.0 and wave.nodes[1].neural_in == [0.0,0.0,0.0],"Quarantine drops undelivered neural activation")
+	check(not wave.neural_recent(0,1),"Quarantine suppresses old pulse display")
+	var relay_rotation = Model.new(2628)
+	relay_rotation._add(Vector2i.RIGHT,0,"collector")
+	relay_rotation._add(Vector2i(2,0),1,"processor")
+	relay_rotation._add(Vector2i(1,1),1,"processor")
+	relay_rotation._add(Vector2i(1,-1),1,"processor")
+	relay_rotation.nodes[1].neural = [1.0,0.0,0.0]
+	var relay_targets: Dictionary = {}
+	for relay_window in range(4):
+		relay_rotation.tick = (relay_window+1)*Model.NEURAL_RELAY_INTERVAL-1
+		var relay_paid: float = relay_rotation._neural_relay(relay_rotation.nodes[1],100.0,3)
+		check(is_equal_approx(relay_paid,Model.NEURAL_RELAY_ENERGY) and relay_rotation.neural_pending.size() == 1,"Scheduled relay pays for one packet")
+		if not relay_rotation.neural_pending.is_empty():
+			relay_targets[relay_rotation.neural_pending[0].y] = true
+		relay_rotation.neural_pending.clear()
+	check(relay_targets.size() == 4,"Relay cadence rotates across all four connected neighbors")
+	relay_rotation.nodes[2].isolated = true
+	relay_rotation.tick = 31
+	check(relay_rotation._neural_relay_target(relay_rotation.nodes[1]) != 2,"Relay skips quarantined neighbor")
 	var neural_bad = neural_world.snapshot()
 	neural_bad.nodes[1].neural[0] = 1.1
 	check(not restored.restore(neural_bad),"Reject invalid activation")
