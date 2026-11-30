@@ -1695,6 +1695,31 @@ func _initialize() -> void:
 	for pressure_sample in range(80):
 		regulation._neural_integrate(regulation.nodes[1])
 	check(regulation.nodes[1].neural_pressure < 0.02 and regulation.nodes[1].neural[1] < 0.03,"Restored supply dissipates demand wave")
+	# A paid demand pulse remains available across the relay cadence,
+	# attenuates across hops and can change actual sibling power.
+	var demand_wave = Model.new(2633)
+	demand_wave._add(Vector2i.RIGHT,0,"collector")
+	demand_wave._add(Vector2i.LEFT,0,"collector")
+	demand_wave._add(Vector2i(2,0),1,"processor")
+	for component in demand_wave.nodes:
+		component.energy = 8.0
+	demand_wave.nodes[3].neural = [0.0,1.0,0.0]
+	demand_wave._neural_deliver(demand_wave.nodes[3],demand_wave.nodes[1])
+	for pulse_sample in range(Model.NEURAL_RELAY_INTERVAL):
+		demand_wave._neural_integrate(demand_wave.nodes[1])
+	check(demand_wave.nodes[1].neural[1] > 0.05 and demand_wave.nodes[1].neural[1] < 1.0,"Demand wave survives one relay window without amplification")
+	demand_wave.nodes[1].neural_pressure = 0.8
+	demand_wave.nodes[1].neural[1] = 0.9
+	demand_wave.nodes[2].neural = [0.0,0.0,0.0]
+	demand_wave.nodes[2].neural_pressure = 0.0
+	var wave_control = Model.new(0)
+	check(wave_control.restore(demand_wave.snapshot()),"Demand allocation control starts at same snapshot")
+	wave_control.set_neural_enabled(false)
+	demand_wave.step(false)
+	wave_control.step(false)
+	check(demand_wave.nodes[1].energy > wave_control.nodes[1].energy and demand_wave.nodes[2].energy >= wave_control.nodes[2].energy*Model.POWER_EQUAL_FRACTION,"Sustained demand increases real delivered supply while sibling floor survives")
+	var demand_ledger: Dictionary = demand_wave.power
+	check(absf(demand_ledger.generated+demand_ledger.stored_before-demand_ledger.stored_after-demand_ledger.used-demand_ledger.lost-demand_ledger.unused)<0.00001,"Demand wave conserves energy")
 	var regulation_copy = Model.new(0)
 	check(regulation_copy.restore(regulation.snapshot()) and regulation_copy.snapshot() == regulation.snapshot(),"Homeostatic memory restores exactly")
 	var v27_regulation = regulation.snapshot()

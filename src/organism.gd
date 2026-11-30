@@ -1034,7 +1034,11 @@ func _neural_integrate(n: Dictionary) -> void:
 	n.neural_stress = lerpf(n.neural_stress,alarm,1.0-NEURAL_STRESS_MEMORY)
 	var regional_need: float = incoming[1]*n.neural_gain
 	activation[0] = lerpf(activation[0],maxf(activity,incoming[0]*n.neural_gain),1.0-NEURAL_MEMORY)
-	activation[1] = lerpf(activation[1],maxf(maxf(demand,n.neural_pressure*0.8),regional_need),1.0-NEURAL_MEMORY)
+	var demand_target: float = maxf(maxf(demand,n.neural_pressure*0.8),regional_need)
+	# Fast rise, slower release: a single paid pulse remains long
+	# enough for the next staggered relay. Attenuation still prevents
+	# a signal with no continuing source from sustaining itself.
+	activation[1] = lerpf(activation[1],demand_target,0.5 if demand_target > activation[1] else 0.16)
 	activation[2] = lerpf(activation[2],maxf(maxf(alarm,n.neural_stress*0.8),incoming[2]*n.neural_gain),1.0-NEURAL_MEMORY)
 	incoming[0] = 0.0
 	incoming[1] = 0.0
@@ -1218,7 +1222,9 @@ func _neural_relay_target(n: Dictionary) -> int:
 	# notify its supplier without replacing the normal rotation.
 	if n.parent >= 0 and window%4 == 1 and n.neural_pressure > 0.55 and not nodes[n.parent].isolated and nodes[n.parent].health > 0.0 and not nodes[n.parent].retired:
 		return n.parent
-	var start: int = posmod(window,4)
+	# With lateral peers, ordinary tree relay normally runs on odd
+	# windows. Divide by two to avoid repeating two of four directions.
+	var start: int = posmod(floori(float(window)/2.0) if _bridge_degree(n.id) > 0 else window,4)
 	for offset in range(4):
 		var id: int = occupied.get(n.pos+DIRECTIONS[(start+offset)%4],-1)
 		if id < 0:

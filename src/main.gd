@@ -1695,6 +1695,14 @@ func _draw() -> void:
 					draw_circle(p1.lerp(p2,phase),2.6,Color("#f6e6ff"))
 				if pulse_b:
 					draw_circle(p2.lerp(p1,phase),2.6,Color("#a2ffe5"))
+	# Paint the entire activation field before any individual chip
+	# artwork so a neighboring halo cannot obscure the component.
+	if overlay == 6:
+		for id in visible_ids:
+			var glow_node: Dictionary = model.nodes[id]
+			var glow_point: Vector2 = Vector2(glow_node.pos)*CELL
+			if visible_rect.has_point(glow_point):
+				_draw_neural_halo(glow_node,glow_point,_neural_color(glow_node))
 	for id in visible_ids:
 		var n: Dictionary = model.nodes[id]
 		var p: Vector2 = Vector2(n.pos)*CELL
@@ -1801,15 +1809,17 @@ func _neural_glow() -> Texture2D:
 		neural_glow_texture = ImageTexture.create_from_image(image)
 	return neural_glow_texture
 
-func _draw_neural_chip(n: Dictionary, p: Vector2, tint: Color) -> void:
-	# The halo is driven by real activation; cached component art is
-	# kept intact even when hundreds of components are visible.
+func _draw_neural_halo(n: Dictionary, p: Vector2, tint: Color) -> void:
+	# The halo is driven by real activation, not random animation.
 	var intensity: float = maxf(n.neural[1],maxf(n.neural[0]*0.65,n.neural[2]))
 	if n.health > 0.0 and intensity > 0.04:
 		var glow_size: float = 44.0+38.0*intensity
 		var glow_color: Color = tint
 		glow_color.a = 0.25+0.65*intensity
 		draw_texture_rect(_neural_glow(),Rect2(p-Vector2.ONE*glow_size/2.0,Vector2.ONE*glow_size),false,glow_color)
+
+func _draw_neural_chip(n: Dictionary, p: Vector2, tint: Color) -> void:
+	var intensity: float = maxf(n.neural[1],maxf(n.neural[0]*0.65,n.neural[2]))
 	var art_size: float = 38.0 if n.kind == "core" else 32.0
 	var art_tint: Color = Color.WHITE if n.health > 0.0 and n.energy >= 0.1 else Color(0.55,0.55,0.55)
 	if n.health <= 0.0:
